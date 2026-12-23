@@ -65,6 +65,18 @@ class ClientSettings(context: Context) {
     val cachedUpdateUrl: String?
         get() = preferences.getString(KEY_UPDATE_URL, null)
 
+    val cachedUpdateDownloadUrl: String?
+        get() = preferences.getString(KEY_UPDATE_DOWNLOAD_URL, null)
+
+    val cachedUpdateAssetName: String?
+        get() = preferences.getString(KEY_UPDATE_ASSET_NAME, null)
+
+    val cachedUpdateAssetSize: Long
+        get() = preferences.getLong(KEY_UPDATE_ASSET_SIZE, 0L)
+
+    val cachedUpdateSha256: String?
+        get() = preferences.getString(KEY_UPDATE_SHA256, null)
+
     val dismissedUpdateVersion: String?
         get() = preferences.getString(KEY_UPDATE_DISMISSED, null)
 
@@ -73,10 +85,17 @@ class ClientSettings(context: Context) {
             .putLong(KEY_UPDATE_CHECKED_AT, checkedAt)
             .putString(KEY_UPDATE_VERSION, update?.version)
             .putString(KEY_UPDATE_URL, update?.url)
+            .putString(KEY_UPDATE_DOWNLOAD_URL, update?.downloadUrl)
+            .putString(KEY_UPDATE_ASSET_NAME, update?.assetName)
+            .putLong(KEY_UPDATE_ASSET_SIZE, update?.assetSize ?: 0L)
+            .putString(KEY_UPDATE_SHA256, update?.sha256)
             .commit()
 
     fun dismissUpdate(version: String): Boolean =
         preferences.edit().putString(KEY_UPDATE_DISMISSED, version).commit()
+
+    fun clearDismissedUpdate(): Boolean =
+        preferences.edit().remove(KEY_UPDATE_DISMISSED).commit()
 
     fun clearCertificate(): Boolean =
         preferences.edit()
@@ -101,6 +120,10 @@ class ClientSettings(context: Context) {
         private const val KEY_UPDATE_CHECKED_AT = "update_checked_at"
         private const val KEY_UPDATE_VERSION = "update_version"
         private const val KEY_UPDATE_URL = "update_url"
+        private const val KEY_UPDATE_DOWNLOAD_URL = "update_download_url"
+        private const val KEY_UPDATE_ASSET_NAME = "update_asset_name"
+        private const val KEY_UPDATE_ASSET_SIZE = "update_asset_size"
+        private const val KEY_UPDATE_SHA256 = "update_sha256"
         private const val KEY_UPDATE_DISMISSED = "update_dismissed"
 
         const val DEFAULT_CLOUD_THRESHOLD_BYTES = 15L * 1024L * 1024L

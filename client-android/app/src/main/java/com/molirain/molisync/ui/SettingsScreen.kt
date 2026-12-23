@@ -60,17 +60,20 @@ import com.molirain.molisync.MoliSyncApp
 import com.molirain.molisync.data.ClientSettings
 import com.molirain.molisync.data.ConnectionState
 import com.molirain.molisync.data.UpdateCheckState
+import com.molirain.molisync.data.UpdateDownloadState
 import com.molirain.molisync.transfer.TransferNotifications
 import com.molirain.molisync.ui.theme.MoliColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
     app: MoliSyncApp,
     onBack: () -> Unit,
+    onInstallUpdate: (File) -> Unit = {},
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -82,6 +85,7 @@ fun SettingsScreen(
     val self by app.deviceDirectory.self.collectAsStateWithLifecycle()
     val others by app.deviceDirectory.devices.collectAsStateWithLifecycle()
     val updateCheck by app.updateCheckState.collectAsStateWithLifecycle()
+    val updateDownload by app.appUpdater.state.collectAsStateWithLifecycle()
 
     var thresholdMb by remember {
         mutableFloatStateOf(app.settings.cloudThresholdBytes / (1024f * 1024f))
@@ -322,10 +326,45 @@ fun SettingsScreen(
 
             OutlinedButton(
                 onClick = { app.checkForUpdates(force = true) },
-                enabled = updateCheck != UpdateCheckState.Checking,
+                enabled = updateCheck != UpdateCheckState.Checking &&
+                    updateDownload !is UpdateDownloadState.Downloading,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("检查更新")
+            }
+            when (val dl = updateDownload) {
+                is UpdateDownloadState.Downloading -> {
+                    if (dl.totalBytes > 0L) {
+                        val percent = (dl.fraction * 100f).toInt().coerceIn(0, 100)
+                        LinearProgressIndicator(
+                            progress = { dl.fraction },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            "正在下载 ${dl.version}（$percent%）· 通知栏可随时查看",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            "正在下载 ${dl.version}（已下载 ${TransferNotifications.formatBytes(dl.downloadedBytes)}）· 通知栏可随时查看",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                is UpdateDownloadState.ReadyToInstall -> {
+                    Button(
+                        onClick = { onInstallUpdate(dl.apkFile) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("立即安装新版本 ${dl.version}")
+                    }
+                }
+
+                else -> Unit
             }
             UpdateStatusLine(updateCheck)
         }

@@ -3,8 +3,10 @@ package com.molirain.molisync.data
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class UpdateCheckerTest {
 
@@ -70,5 +72,82 @@ class UpdateCheckerTest {
         assertFalse(UpdateChecker.isSemVer("0.5"))
         assertFalse(UpdateChecker.isSemVer("0.5.1.2"))
         assertFalse(UpdateChecker.isSemVer("dev"))
+    }
+
+    @Test
+    fun `extracts apk asset metadata and sha256 digest`() {
+        val digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val json = """
+            [
+              {
+                "tag_name": "android-v0.5.5",
+                "html_url": "https://github.com/Molirain/Moli_Sync/releases/tag/android-v0.5.5",
+                "assets": [
+                  {
+                    "name": "checksums.txt",
+                    "browser_download_url": "https://github.com/Molirain/Moli_Sync/releases/download/android-v0.5.5/checksums.txt",
+                    "size": 64
+                  },
+                  {
+                    "name": "insecure.apk",
+                    "browser_download_url": "http://github.com/Molirain/Moli_Sync/releases/download/android-v0.5.5/insecure.apk",
+                    "size": 100
+                  },
+                  {
+                    "name": "MoliSync-Android-0.5.5.apk",
+                    "browser_download_url": "https://github.com/Molirain/Moli_Sync/releases/download/android-v0.5.5/MoliSync-Android-0.5.5.apk",
+                    "size": 18245120,
+                    "digest": "sha256:${digest.uppercase()}"
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val latest = UpdateChecker.selectLatest(json)
+
+        assertEquals("0.5.5", latest?.version)
+        assertEquals("MoliSync-Android-0.5.5.apk", latest?.assetName)
+        assertEquals(18245120L, latest?.assetSize)
+        assertEquals(
+            "https://github.com/Molirain/Moli_Sync/releases/download/android-v0.5.5/MoliSync-Android-0.5.5.apk",
+            latest?.downloadUrl,
+        )
+        assertEquals(digest, latest?.sha256)
+    }
+
+    @Test
+    fun `parses and validates sha256 digests`() {
+        val hex = "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb"
+        assertEquals(hex, UpdateChecker.parseSha256Digest("sha256:${hex.uppercase()}"))
+        assertEquals(hex, UpdateChecker.parseSha256Digest(hex))
+        assertNull(UpdateChecker.parseSha256Digest("sha256:short"))
+        assertNull(UpdateChecker.parseSha256Digest("sha256:" + "z".repeat(64)))
+        assertNull(UpdateChecker.parseSha256Digest(""))
+        assertNull(UpdateChecker.parseSha256Digest(null))
+    }
+
+    @Test
+    fun `validates apk download url scheme and host`() {
+        val valid = AppUpdater.validateDownloadUrl(
+            "https://github.com/Molirain/Moli_Sync/releases/download/android-v0.5.5/MoliSync-Android-0.5.5.apk",
+        )
+        assertTrue(valid.isHttps)
+        assertEquals("github.com", valid.host)
+
+        val cdn = AppUpdater.validateDownloadUrl(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo.apk",
+        )
+        assertTrue(cdn.isHttps)
+
+        assertThrows(IOException::class.java) {
+            AppUpdater.validateDownloadUrl("http://github.com/Molirain/Moli_Sync/a.apk")
+        }
+        assertThrows(IOException::class.java) {
+            AppUpdater.validateDownloadUrl("https://evil.example.com/MoliSync-Android-0.5.5.apk")
+        }
+        assertThrows(IOException::class.java) {
+            AppUpdater.validateDownloadUrl("not a url")
+        }
     }
 }

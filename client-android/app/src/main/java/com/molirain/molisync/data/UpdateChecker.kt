@@ -15,6 +15,10 @@ data class AppUpdate(
     val tag: String,
     val url: String,
     val notes: String?,
+    val downloadUrl: String? = null,
+    val assetName: String? = null,
+    val assetSize: Long = 0L,
+    val sha256: String? = null,
 )
 
 /**
@@ -85,15 +89,56 @@ class UpdateChecker(
                     if (!isSemVer(version)) {
                         null
                     } else {
+                        val asset = pickApkAsset(release.assets)
                         AppUpdate(
                             version = version,
                             tag = release.tagName,
                             url = release.htmlUrl.ifBlank { RELEASES_PAGE },
                             notes = release.body?.takeIf { it.isNotBlank() },
+                            downloadUrl = asset?.browserDownloadUrl?.takeIf { it.isNotBlank() },
+                            assetName = asset?.name?.takeIf { it.isNotBlank() },
+                            assetSize = asset?.size ?: 0L,
+                            sha256 = parseSha256Digest(asset?.digest),
                         )
                     }
                 }
                 .maxWithOrNull { left, right -> compareVersions(left.version, right.version) }
+        }
+
+        internal fun pickApkAsset(assets: List<GitHubAsset>): GitHubAsset? {
+            var fallback: GitHubAsset? = null
+            for (asset in assets) {
+                if (asset.name.isBlank() ||
+                    !asset.name.endsWith(".apk", ignoreCase = true) ||
+                    !asset.browserDownloadUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    continue
+                }
+                if (asset.name.contains("MoliSync-Android", ignoreCase = true)) {
+                    return asset
+                }
+                if (fallback == null) {
+                    fallback = asset
+                }
+            }
+            return fallback
+        }
+
+        internal fun parseSha256Digest(digest: String?): String? {
+            if (digest.isNullOrBlank()) {
+                return null
+            }
+            var value = digest.trim()
+            if (value.startsWith("sha256:", ignoreCase = true)) {
+                value = value.substring("sha256:".length).trim()
+            }
+            if (value.length != 64) {
+                return null
+            }
+            if (!value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                return null
+            }
+            return value.lowercase()
         }
 
         /** "v0.5.1" / "0.5.1-rc1" -> "0.5.1". */
@@ -124,11 +169,20 @@ class UpdateChecker(
     }
 
     @Serializable
+    internal data class GitHubAsset(
+        val name: String = "",
+        @SerialName("browser_download_url") val browserDownloadUrl: String = "",
+        val size: Long = 0L,
+        val digest: String? = null,
+    )
+
+    @Serializable
     internal data class GitHubRelease(
         @SerialName("tag_name") val tagName: String = "",
         @SerialName("html_url") val htmlUrl: String = "",
         @SerialName("body") val body: String? = null,
         val draft: Boolean = false,
         val prerelease: Boolean = false,
+        val assets: List<GitHubAsset> = emptyList(),
     )
 }

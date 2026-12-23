@@ -2,12 +2,14 @@ package com.molirain.molisync
 
 import android.app.Application
 import com.molirain.molisync.data.AppUpdate
+import com.molirain.molisync.data.AppUpdater
 import com.molirain.molisync.data.ClientSettings
 import com.molirain.molisync.data.ConnectionState
 import com.molirain.molisync.data.ControlPlaneClient
 import com.molirain.molisync.data.DeviceDirectory
 import com.molirain.molisync.data.UpdateChecker
 import com.molirain.molisync.data.UpdateCheckState
+import com.molirain.molisync.data.UpdateNotifications
 import com.molirain.molisync.data.UpdatePolicy
 import com.molirain.molisync.data.cloud.CloudRepository
 import com.molirain.molisync.security.KeyChainAdapter
@@ -42,6 +44,9 @@ class MoliSyncApp : Application() {
         private set
 
     lateinit var p2pListener: P2pListener
+        private set
+
+    lateinit var appUpdater: AppUpdater
         private set
 
     /** A newer Android build that the user has not dismissed yet. */
@@ -83,6 +88,9 @@ class MoliSyncApp : Application() {
             endpoints = { p2pListener.endpoints() },
         )
         TransferNotifications.createChannel(this)
+        UpdateNotifications.createChannel(this)
+        appUpdater = AppUpdater(this, applicationScope)
+        appUpdater.cleanupOldApks(BuildConfig.VERSION_NAME)
         // The server may name this device after its certificate common name,
         // while the ticket always carries the server-assigned DeviceID.
         p2pListener.useServerDeviceId {
@@ -127,7 +135,16 @@ class MoliSyncApp : Application() {
                 UpdateChecker.compareVersions(cachedVersion, BuildConfig.VERSION_NAME) > 0 &&
                 cachedVersion != settings.dismissedUpdateVersion
             ) {
-                AppUpdate(cachedVersion, "", cachedUrl, null)
+                AppUpdate(
+                    version = cachedVersion,
+                    tag = "android-v$cachedVersion",
+                    url = cachedUrl,
+                    notes = null,
+                    downloadUrl = settings.cachedUpdateDownloadUrl,
+                    assetName = settings.cachedUpdateAssetName,
+                    assetSize = settings.cachedUpdateAssetSize,
+                    sha256 = settings.cachedUpdateSha256,
+                )
             } else {
                 null
             }
@@ -149,7 +166,13 @@ class MoliSyncApp : Application() {
                     pendingUpdate.value = null
                 } else {
                     updateCheckState.value = UpdateCheckState.Available(found)
-                    pendingUpdate.value = found.takeIf { it.version != settings.dismissedUpdateVersion }
+                    if (force) {
+                        settings.clearDismissedUpdate()
+                        appUpdater.resetIfFailed()
+                        pendingUpdate.value = found
+                    } else {
+                        pendingUpdate.value = found.takeIf { it.version != settings.dismissedUpdateVersion }
+                    }
                 }
             }.onFailure { failure ->
                 // A failed lookup must not consume the interval, otherwise a

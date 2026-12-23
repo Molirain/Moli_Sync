@@ -3,4 +3,6 @@
     <string name="share_label">分享到 MoliSync</string>
     <string name="notification_channel_transfers">文件传输</string>
     <string name="notification_channel_description">显示大文件传输的实时进度与速率</string>
+    <string name="notification_channel_updates">应用更新</string>
+    <string name="notification_channel_updates_description">显示新版本下载进度与快捷安装入口</string>
 </resources>

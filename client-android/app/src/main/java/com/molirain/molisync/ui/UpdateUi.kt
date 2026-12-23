@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -22,6 +24,9 @@ import androidx.compose.ui.unit.dp
 import com.molirain.molisync.BuildConfig
 import com.molirain.molisync.data.AppUpdate
 import com.molirain.molisync.data.UpdateCheckState
+import com.molirain.molisync.data.UpdateDownloadState
+import com.molirain.molisync.transfer.TransferNotifications
+import java.io.File
 
 /** Opens an https link in the browser; other schemes are ignored. */
 internal fun openExternalUrl(context: Context, url: String) {
@@ -36,39 +41,165 @@ internal fun openExternalUrl(context: Context, url: String) {
 }
 
 /**
- * Update prompt rendered by the root screen so a manual check from the
- * settings page shows the dialog immediately.
+ * Update prompt rendered by the root screen. Supports click-to-download with
+ * live progress mirrored in the notification bar, SHA-256 verification, and
+ * one-tap handoff to the Android package installer.
  */
 @Composable
 fun AppUpdateDialog(
     update: AppUpdate,
+    downloadState: UpdateDownloadState,
     onDismiss: () -> Unit,
-    onDownload: () -> Unit,
+    onStartDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstall: (File) -> Unit,
+    onOpenBrowser: () -> Unit,
 ) {
+    val activeDownloading = downloadState as? UpdateDownloadState.Downloading
+    val activeReady = (downloadState as? UpdateDownloadState.ReadyToInstall)
+        ?.takeIf { it.version == update.version }
+    val activeFailed = (downloadState as? UpdateDownloadState.Failed)
+        ?.takeIf { it.version == update.version }
+    val hasDirectAsset = !update.downloadUrl.isNullOrBlank()
+
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("发现新版本 ${update.version}") },
+        onDismissRequest = {
+            if (activeDownloading == null) {
+                onDismiss()
+            }
+        },
+        title = {
+            Text(
+                when {
+                    activeReady != null -> "新版本 ${update.version} 已就绪"
+                    activeDownloading != null -> "正在下载 ${update.version}"
+                    else -> "发现新版本 ${update.version}"
+                },
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val sizeLabel = if (update.assetSize > 0L) {
+                    " · ${TransferNotifications.formatBytes(update.assetSize)}"
+                } else {
+                    ""
+                }
                 Text(
-                    "当前版本 ${BuildConfig.VERSION_NAME}",
+                    "当前版本 ${BuildConfig.VERSION_NAME}$sizeLabel",
                     style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                update.notes?.let { notes ->
-                    Text(
-                        notes.take(400),
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+
+                when {
+                    activeDownloading != null -> {
+                        if (activeDownloading.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = { activeDownloading.fraction },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            val percent = (activeDownloading.fraction * 100f).toInt().coerceIn(0, 100)
+                            Text(
+                                "$percent% · ${TransferNotifications.formatBytes(activeDownloading.downloadedBytes)} / " +
+                                    TransferNotifications.formatBytes(activeDownloading.totalBytes),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text(
+                                "已下载 ${TransferNotifications.formatBytes(activeDownloading.downloadedBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Text(
+                            "通知栏同步显示进度，切到后台也能继续下载。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    activeReady != null -> {
+                        Text(
+                            "安装包已下载并校验完成。点击「立即安装」即可直接升级；通知栏也会保留快捷安装入口。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+
+                    activeFailed != null -> {
+                        Text(
+                            "下载失败：${activeFailed.message}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+
+                    else -> {
+                        update.notes?.let { notes ->
+                            Text(
+                                notes.take(400),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 8,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDownload) { Text("前往下载") }
+            when {
+                activeReady != null -> {
+                    TextButton(onClick = { onInstall(activeReady.apkFile) }) {
+                        Text("立即安装")
+                    }
+                }
+
+                activeDownloading != null -> {
+                    TextButton(onClick = onDismiss) {
+                        Text("后台下载")
+                    }
+                }
+
+                activeFailed != null -> {
+                    Row {
+                        TextButton(onClick = onOpenBrowser) { Text("浏览器打开") }
+                        TextButton(onClick = onStartDownload) { Text("重试") }
+                    }
+                }
+
+                hasDirectAsset -> {
+                    TextButton(onClick = onStartDownload) { Text("立即下载") }
+                }
+
+                else -> {
+                    TextButton(onClick = onOpenBrowser) { Text("前往下载") }
+                }
+            }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("稍后") }
+            when {
+                activeDownloading != null -> {
+                    TextButton(onClick = onCancelDownload) { Text("取消下载") }
+                }
+
+                activeReady != null -> {
+                    TextButton(onClick = onDismiss) { Text("稍后") }
+                }
+
+                activeFailed != null -> {
+                    TextButton(onClick = onDismiss) { Text("关闭") }
+                }
+
+                hasDirectAsset -> {
+                    Row {
+                        TextButton(onClick = onOpenBrowser) { Text("浏览器") }
+                        TextButton(onClick = onDismiss) { Text("稍后") }
+                    }
+                }
+
+                else -> {
+                    TextButton(onClick = onDismiss) { Text("稍后") }
+                }
+            }
         },
     )
 }
