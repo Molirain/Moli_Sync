@@ -88,6 +88,9 @@ class MoliSyncApp : Application() {
         p2pListener.useServerDeviceId {
             (controlPlane.state.value as? ConnectionState.Connected)?.deviceId
         }
+        // Push the newly bound listener port immediately instead of waiting for
+        // the next periodic heartbeat (hello may fire before KeyChain loads).
+        p2pListener.onReady = { controlPlane.refreshEndpoints() }
 
         applicationScope.launch {
             controlPlane.sessionTickets.collect { ticket ->
@@ -172,7 +175,7 @@ class MoliSyncApp : Application() {
     /** Applies a new certificate or device name without restarting the app. */
     fun restartTransport() {
         p2pListener.stop()
-        startTransport()
+        p2pListener.start()
         controlPlane.restart()
     }
 }

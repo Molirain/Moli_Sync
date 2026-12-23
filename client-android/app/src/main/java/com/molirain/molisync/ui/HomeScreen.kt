@@ -152,7 +152,7 @@ fun HomeScreen(app: MoliSyncApp, onSettings: () -> Unit) {
     val threshold = app.settings.cloudThresholdBytes
     val connected = connection is ConnectionState.Connected
     val onlineCount = others.size + if (self != null) 1 else 0
-    val p2pTargets = others.values.count { it.endpoints.isNotEmpty() }
+    val p2pTargets = others.size
 
     LaunchedEffect(state.message) {
         val message = state.message

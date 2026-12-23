@@ -12,29 +12,30 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.encodeToString
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
 sealed interface ConnectionState {
@@ -45,9 +46,10 @@ sealed interface ConnectionState {
 }
 
 /**
- * Control-plane WebSocket used for device discovery. It reuses the KeyChain
- * mTLS client, registers the Android device and maintains the online device
- * table. Text/file sync itself is handled by other modules.
+ * Control-plane WebSocket used for device discovery and P2P signaling. It
+ * reuses the KeyChain mTLS client, adopts the server-assigned DeviceID from
+ * the welcome frame (supporting both fingerprint and dn_cn modes), and keeps
+ * candidate P2P endpoints up to date.
  */
 class ControlPlaneClient(
     private val context: Context,
@@ -63,13 +65,24 @@ class ControlPlaneClient(
 
     private val _sessionTickets = MutableSharedFlow<SessionTicket>(
         extraBufferCapacity = 16,
-        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
-    val sessionTickets: kotlinx.coroutines.flow.SharedFlow<SessionTicket> =
-        _sessionTickets.asSharedFlow()
+    val sessionTickets: SharedFlow<SessionTicket> = _sessionTickets.asSharedFlow()
+
+    private val _serverErrors = MutableSharedFlow<Pair<String, String>>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
 
     @Volatile
     private var activeSocket: WebSocket? = null
+
+    @Volatile
+    private var activeFingerprint: String = ""
+
+    /** SHA-256 fingerprint of the active KeyChain identity, if loaded. */
+    val certificateFingerprint: String
+        get() = activeFingerprint
 
     private val restartMutex = Mutex()
     private var sessionJob: Job? = null
@@ -110,6 +123,47 @@ class ControlPlaneClient(
         }
     }
 
+    /**
+     * Pushes the latest P2P listener endpoints to the server immediately (for
+     * example right after the asynchronous P2P listener finishes binding its
+     * port) instead of waiting for the next periodic heartbeat.
+     */
+    fun refreshEndpoints() {
+        val socket = activeSocket ?: return
+        val current = endpoints()
+        val payload = runCatching {
+            ProtocolJson.encodeToString(HeartbeatDto.serializer(), HeartbeatDto(endpoints = current))
+        }.getOrNull() ?: return
+        socket.send(payload)
+        updateSelfInDirectory(current)
+    }
+
+    private fun updateSelfInDirectory(currentEndpoints: List<EndpointDto>) {
+        val currentState = _state.value as? ConnectionState.Connected ?: return
+        val mapped = currentEndpoints.mapNotNull { dto ->
+            val network = dto.network.lowercase()
+            if ((network == "lan" || network == "vpn") && dto.port in 1..65535 && isNumericIp(dto.ip)) {
+                DeviceEndpoint(
+                    network = network,
+                    ip = dto.ip,
+                    port = dto.port,
+                    priority = if (dto.priority > 0) dto.priority else if (network == "lan") 100 else 50,
+                )
+            } else {
+                null
+            }
+        }
+        directory.setSelf(
+            DeviceTarget(
+                deviceId = currentState.deviceId,
+                name = settings.deviceName,
+                platform = "android",
+                endpoints = mapped,
+                fingerprint = activeFingerprint,
+            ),
+        )
+    }
+
     private suspend fun runWithReconnect(serverUrl: String, alias: String) {
         val mtls = try {
             withContext(Dispatchers.IO) {
@@ -127,6 +181,7 @@ class ControlPlaneClient(
             return
         }
 
+        activeFingerprint = mtls.identity.deviceId
         try {
             var backoffMs = 1_000L
             while (true) {
@@ -159,9 +214,10 @@ class ControlPlaneClient(
     private suspend fun runSession(mtls: com.molirain.molisync.security.MtlsClient, serverUrl: String): Boolean =
         coroutineScope {
             val url = MtlsClientFactory.webSocketUrl(serverUrl)
-            val welcomed = CompletableDeferred<Unit>()
+            val welcomed = CompletableDeferred<String>()
             val closed = CompletableDeferred<Throwable?>()
             val heartbeatIntervalMs = AtomicLong(DEFAULT_HEARTBEAT_MS)
+            val sessionDeviceId = AtomicReference(mtls.identity.deviceId)
 
             val listener = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -180,7 +236,7 @@ class ControlPlaneClient(
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    handleMessage(text, mtls.identity.deviceId, welcomed, heartbeatIntervalMs)
+                    handleMessage(text, mtls.identity.deviceId, sessionDeviceId, welcomed, heartbeatIntervalMs)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -203,21 +259,24 @@ class ControlPlaneClient(
             val webSocket = mtls.client.newWebSocket(request, listener)
 
             try {
-                withTimeout(WELCOME_TIMEOUT_MS) { welcomed.await() }
-                _state.value = ConnectionState.Connected(mtls.identity.deviceId)
+                val assignedId = withTimeout(WELCOME_TIMEOUT_MS) { welcomed.await() }
+                _state.value = ConnectionState.Connected(assignedId)
+                updateSelfInDirectory(endpoints())
 
                 val heartbeatJob = launch {
                     while (isActive) {
                         delay(heartbeatIntervalMs.get())
+                        val currentEndpoints = endpoints()
                         val payload = runCatching {
                             ProtocolJson.encodeToString(
                                 HeartbeatDto.serializer(),
-                                HeartbeatDto(endpoints = endpoints()),
+                                HeartbeatDto(endpoints = currentEndpoints),
                             )
                         }.getOrElse { HEARTBEAT_JSON }
                         if (!webSocket.send(payload)) {
                             break
                         }
+                        updateSelfInDirectory(currentEndpoints)
                     }
                 }
 
@@ -239,8 +298,9 @@ class ControlPlaneClient(
 
     private fun handleMessage(
         text: String,
-        selfDeviceId: String,
-        welcomed: CompletableDeferred<Unit>,
+        certFingerprint: String,
+        sessionDeviceId: AtomicReference<String>,
+        welcomed: CompletableDeferred<String>,
         heartbeatIntervalMs: AtomicLong,
     ) {
         val envelope = runCatching {
@@ -249,31 +309,27 @@ class ControlPlaneClient(
 
         when (envelope.type) {
             "welcome" -> {
+                // Honor the server-assigned DeviceID (fingerprint or cn:<name>).
+                val assignedId = envelope.deviceId?.takeIf { it.isNotBlank() } ?: certFingerprint
+                sessionDeviceId.set(assignedId)
+
                 directory.replaceAll(
                     envelope.devices
                         ?.mapNotNull { it.toTarget() }
-                        ?.filter { it.deviceId != selfDeviceId }
+                        ?.filter { it.deviceId != assignedId }
                         .orEmpty(),
                 )
-                directory.setSelf(
-                    DeviceTarget(
-                        deviceId = selfDeviceId,
-                        name = settings.deviceName,
-                        platform = "android",
-                        endpoints = emptyList(),
-                    ),
-                )
-
                 envelope.heartbeatIntervalMs?.let {
                     heartbeatIntervalMs.set(it.coerceIn(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS))
                 }
-                _state.value = ConnectionState.Connected(selfDeviceId)
-                welcomed.complete(Unit)
+                _state.value = ConnectionState.Connected(assignedId)
+                updateSelfInDirectory(endpoints())
+                welcomed.complete(assignedId)
             }
 
             "presence" -> {
                 val device = envelope.device ?: return
-                if (device.deviceId == selfDeviceId) {
+                if (device.deviceId == sessionDeviceId.get()) {
                     return
                 }
                 when (envelope.state) {
@@ -306,7 +362,13 @@ class ControlPlaneClient(
                 )
             }
 
-            "error" -> Log.w(TAG, "server error ${envelope.code}: ${envelope.message}")
+            "error" -> {
+                val code = envelope.code.orEmpty()
+                val message = envelope.message.orEmpty()
+                Log.w(TAG, "server error $code: $message")
+                _serverErrors.tryEmit(code to message)
+            }
+
             "heartbeat_ack", "pong" -> Unit
             "sync_record" -> syncEvents?.tryEmit(Unit)
             else -> Log.d(TAG, "ignored control message ${envelope.type}")
@@ -327,12 +389,8 @@ class ControlPlaneClient(
 
     /**
      * Requests a session and waits for the server-issued ticket that belongs to
-     * this device as the sender.
-     *
-     * The ticket collector subscribes *before* the request is sent: the server
-     * can answer within the same millisecond, and an un-replayed SharedFlow
-     * emission that arrives first would be lost, leaving the sender waiting for
-     * a ticket it already discarded.
+     * this device as the sender, failing immediately if the server rejects the
+     * request (for example when the peer went offline).
      */
     suspend fun openSession(
         toDeviceId: String,
@@ -344,18 +402,31 @@ class ControlPlaneClient(
 
         return withTimeout(timeoutMs) {
             coroutineScope {
-                val ticket = async(start = CoroutineStart.UNDISPATCHED) {
-                    sessionTickets.first { it.fromDeviceId == selfId && it.toDeviceId == toDeviceId }
+                val result = CompletableDeferred<SessionTicket>()
+                val ticketJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    val matched = sessionTickets.first { it.fromDeviceId == selfId && it.toDeviceId == toDeviceId }
+                    result.complete(matched)
                 }
-                if (!requestSession(toDeviceId, transferName)) {
-                    ticket.cancel()
-                    throw IOException("控制面未连接，无法协商 P2P 会话")
+                val errorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    val (code, message) = _serverErrors.first { (code, _) ->
+                        code == "peer_unavailable" || code == "session_failed" ||
+                            code == "not_registered" || code == "invalid_message"
+                    }
+                    val detail = when {
+                        code == "peer_unavailable" -> "目标设备当前不在线"
+                        message.isNotBlank() -> message
+                        else -> "服务器拒绝了 P2P 会话请求"
+                    }
+                    result.completeExceptionally(IOException(detail))
                 }
                 try {
-                    ticket.await()
-                } catch (failure: Throwable) {
-                    ticket.cancel()
-                    throw failure
+                    if (!requestSession(toDeviceId, transferName)) {
+                        throw IOException("控制面未连接，无法协商 P2P 会话")
+                    }
+                    result.await()
+                } finally {
+                    ticketJob.cancel()
+                    errorJob.cancel()
                 }
             }
         }

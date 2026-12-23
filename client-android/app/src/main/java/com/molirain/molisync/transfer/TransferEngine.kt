@@ -10,10 +10,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.EOFException
 
 /**
  * Orchestrates a full send:
- *   PFD -> reusable 1 MiB buffer -> BLAKE3 -> framed TLS stream
+ *   PFD -> reusable 1 MiB buffer -> BLAKE3 -> framed TLS/relay stream -> FILE_ACK
  *
  * File descriptors are opened by ShareActivity while its temporary URI grant is
  * valid and handed to the service. The engine reads those descriptors directly;
@@ -50,14 +52,14 @@ class TransferEngine(
                     ticket = requireNotNull(request.ticket),
                     deviceId = request.selfDeviceId.orEmpty(),
                     deviceFingerprint = request.selfFingerprint.orEmpty()
-                        .ifBlank { request.selfDeviceId.orEmpty().takeIf { isCertificateFingerprint(it) }.orEmpty() },
+                        .ifBlank { request.selfDeviceId.orEmpty().takeIf { id -> isCertificateFingerprint(id) }.orEmpty() },
                     deviceName = request.selfDeviceName.orEmpty(),
                     files = request.files.map { file ->
                         P2pFileMeta(name = file.name, size = file.size, mimeType = file.mimeType)
                     },
                 ),
             )
-            // Blocking socket writes do not react to coroutine cancellation.
+            // Blocking socket writes/reads do not react to coroutine cancellation.
             // Closing the session from a sibling coroutine unblocks them when
             // the user cancels or Android 15's dataSync timeout fires.
             val closeOnCancellation = launch {
@@ -70,6 +72,7 @@ class TransferEngine(
 
             val writer = DataPlaneFrameWriter(session.output)
             val sender = ChunkedFileSender()
+            var waitingForAck = false
 
             try {
                 request.files.forEachIndexed { index, file ->
@@ -97,13 +100,19 @@ class TransferEngine(
                 }
 
                 writer.flush()
+                waitingForAck = true
+                waitForFileAcks(session.input, request.files.size)
             } catch (cancellation: CancellationException) {
-                runCatching { writer.writeAbort(currentIndex, "canceled") }
-                runCatching { writer.flush() }
+                if (!waitingForAck) {
+                    runCatching { writer.writeAbort(currentIndex, "canceled") }
+                    runCatching { writer.flush() }
+                }
                 throw cancellation
             } catch (failure: Throwable) {
-                runCatching { writer.writeAbort(currentIndex, failure.message ?: "transfer failed") }
-                runCatching { writer.flush() }
+                if (!waitingForAck) {
+                    runCatching { writer.writeAbort(currentIndex, failure.message ?: "transfer failed") }
+                    runCatching { writer.flush() }
+                }
                 if (!currentCoroutineContext().isActive) {
                     throw CancellationException("transfer canceled", failure)
                 }
@@ -117,12 +126,46 @@ class TransferEngine(
         TransferSummary(completed, totalBytes, elapsedMillis)
     }
 
+    private fun waitForFileAcks(input: java.io.InputStream, fileCount: Int) {
+        val reader = DataPlaneFrameReader(BufferedInputStream(input, 16 * 1024))
+        val acknowledged = BooleanArray(fileCount)
+        var remaining = fileCount
+        while (remaining > 0) {
+            val frame = try {
+                reader.read()
+            } catch (eof: EOFException) {
+                throw TransferException("对端在确认接收完成前断开了连接", eof)
+            }
+            when (frame.type) {
+                FrameType.FILE_ACK -> {
+                    val idx = frame.fileIndex
+                    if (idx !in 0 until fileCount) {
+                        throw TransferException("对端返回了非法的文件确认索引")
+                    }
+                    if (!acknowledged[idx]) {
+                        acknowledged[idx] = true
+                        remaining--
+                    }
+                }
+
+                FrameType.ABORT -> {
+                    val reason = frame.payload.toString(Charsets.UTF_8)
+                    throw TransferException(
+                        if (reason.isBlank()) "对端中止了传输" else "对端中止了传输：$reason",
+                    )
+                }
+
+                else -> throw TransferException("等待确认时收到未知帧类型 (${frame.type})")
+            }
+        }
+    }
+
     /**
      * Tries every LAN/VPN candidate first; if none answers within the race
      * deadline the stream falls back to the server relay for the same session.
      */
     private suspend fun openSession(request: TransferRequest, alias: String): PeerSession {
-        val direct: Exception? = if (request.endpoints.isEmpty()) {
+        val direct: Exception? = if (request.endpoints.isEmpty() || !isCertificateFingerprint(request.pinFingerprint)) {
             null
         } else {
             try {

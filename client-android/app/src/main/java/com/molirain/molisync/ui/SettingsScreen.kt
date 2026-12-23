@@ -296,6 +296,7 @@ fun SettingsScreen(
                 onClick = {
                     app.settings.clear()
                     app.cloudRepository.close()
+                    app.p2pListener.stop()
                     app.controlPlane.stop()
                     onSignOut()
                 },

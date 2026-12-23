@@ -6,8 +6,9 @@ import java.util.Collections
 
 /**
  * Enumerates locally reachable addresses so peers can attempt a direct
- * connection without any external discovery service. Only private/link-local
- * IPv4 addresses are reported; public addresses and loopback are skipped.
+ * connection without any external discovery service. Only routable private
+ * LAN/VPN IPv4 addresses are reported; cellular carrier interfaces, loopback,
+ * and public addresses are skipped.
  */
 object NetworkEndpoints {
 
@@ -30,24 +31,25 @@ object NetworkEndpoints {
                 continue
             }
             val name = iface.name.lowercase()
-            val network = when {
-                name.startsWith("tun") || name.startsWith("ppp") ||
-                    name.startsWith("wg") || name.contains("vpn") -> "vpn"
-                else -> "lan"
+            if (isUnreachableCellularOrDummy(name)) {
+                continue
             }
-            val priority = if (network == "lan") 100 else 50
+            val ifaceIsVpn = isVpnInterface(name)
 
             for (address in Collections.list(iface.inetAddresses)) {
                 if (address !is Inet4Address || address.isLoopbackAddress) {
                     continue
                 }
-                if (!address.isSiteLocalAddress && !isCarrierGradeNat(address)) {
+                val isCgnat = isCarrierGradeNat(address)
+                if (!address.isSiteLocalAddress && !isCgnat) {
                     continue
                 }
                 val ip = address.hostAddress ?: continue
                 if (!seen.add(ip)) {
                     continue
                 }
+                val network = if (ifaceIsVpn || isCgnat) "vpn" else "lan"
+                val priority = if (network == "lan") 100 else 50
                 result.add(LocalAddress(network, ip, priority))
             }
         }
@@ -57,6 +59,23 @@ object NetworkEndpoints {
             .take(8)
             .map { EndpointDto(network = it.network, ip = it.ip, port = port, priority = it.priority) }
     }
+
+    internal fun isVpnInterface(lowerName: String): Boolean =
+        lowerName.startsWith("tun") ||
+            lowerName.startsWith("ppp") ||
+            lowerName.startsWith("wg") ||
+            lowerName.contains("vpn") ||
+            lowerName.contains("tailscale") ||
+            lowerName.contains("zerotier")
+
+    internal fun isUnreachableCellularOrDummy(lowerName: String): Boolean =
+        lowerName.startsWith("rmnet") ||
+            lowerName.startsWith("r_rmnet") ||
+            lowerName.startsWith("v4-rmnet") ||
+            lowerName.startsWith("ccmni") ||
+            lowerName.startsWith("pdp") ||
+            lowerName.startsWith("clat") ||
+            lowerName.startsWith("dummy")
 
     /**
      * 100.64.0.0/10 is used by Tailscale and several carrier/VPN setups but is

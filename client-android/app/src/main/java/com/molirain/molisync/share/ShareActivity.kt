@@ -581,13 +581,14 @@ private suspend fun startTransfer(
             ?: app.settings.certificateFingerprint
             ?: throw IOException("本机身份不可用")
 
+        val resolvedFingerprint = freshest.pinFingerprint.ifBlank { target.pinFingerprint }
         val request = TransferRequest(
             targetDeviceId = target.deviceId,
-            targetFingerprint = target.fingerprint.ifBlank { freshest.pinFingerprint },
+            targetFingerprint = resolvedFingerprint,
             targetName = target.name,
             // Without a pinnable fingerprint the peer cannot be authenticated
             // on a direct TLS link, so the session uses the server relay.
-            endpoints = if (target.pinFingerprint.isBlank()) {
+            endpoints = if (resolvedFingerprint.isBlank()) {
                 emptyList()
             } else {
                 freshest.endpoints.map {
@@ -612,7 +613,8 @@ private suspend fun startTransfer(
             relayUrl = session.relayUrl,
             serverUrl = app.settings.serverUrl,
             selfDeviceId = selfId,
-            selfFingerprint = app.settings.certificateFingerprint,
+            selfFingerprint = app.settings.certificateFingerprint?.takeIf { it.isNotBlank() }
+                ?: app.controlPlane.certificateFingerprint.takeIf { it.isNotBlank() },
             selfDeviceName = app.settings.deviceName,
         )
         request.validate()

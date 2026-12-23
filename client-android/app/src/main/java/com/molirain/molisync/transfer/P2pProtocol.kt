@@ -1,8 +1,11 @@
 package com.molirain.molisync.transfer
 
 import com.molirain.molisync.security.isCertificateFingerprint
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNames
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
@@ -15,7 +18,7 @@ import java.nio.ByteOrder
  * After the TLS handshake the sender writes one manifest frame:
  *
  *   0 4B  manifest length, big endian
- *   4 NB  UTF-8 JSON manifest
+ *   4 NB  UTF-8 JSON manifest (snake_case fields, identical to Windows)
  *
  * followed by the fixed 49-byte data frames defined in [DataPlaneFrameWriter].
  * The receiver answers with FILE_ACK frames once every file is complete.
@@ -65,20 +68,32 @@ object P2pProtocol {
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class P2pFileMeta(
     val name: String,
     val size: Long,
+    @SerialName("mime_type")
+    @JsonNames("mimeType")
     val mimeType: String? = null,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class P2pManifest(
     val version: Int = 1,
+    @SerialName("session_id")
+    @JsonNames("sessionId")
     val sessionId: String,
     val ticket: String,
+    @SerialName("device_id")
+    @JsonNames("deviceId")
     val deviceId: String,
+    @SerialName("device_fingerprint")
+    @JsonNames("deviceFingerprint")
     val deviceFingerprint: String = "",
+    @SerialName("device_name")
+    @JsonNames("deviceName")
     val deviceName: String = "",
     val files: List<P2pFileMeta>,
 ) {

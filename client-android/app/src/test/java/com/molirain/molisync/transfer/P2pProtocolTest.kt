@@ -29,8 +29,43 @@ class P2pProtocolTest {
         val length = ByteBuffer.wrap(bytes, 0, 4).order(ByteOrder.BIG_ENDIAN).int
         assertEquals(bytes.size - 4, length)
 
+        val rawJson = String(bytes, 4, length, Charsets.UTF_8)
+        // Must serialize canonical snake_case fields to interoperate with Windows.
+        assert(rawJson.contains("\"session_id\":\"session-1\"")) { rawJson }
+        assert(rawJson.contains("\"device_id\":\"cn:study-pc\"")) { rawJson }
+        assert(rawJson.contains("\"device_fingerprint\":\"${"ab".repeat(32)}\"")) { rawJson }
+        assert(rawJson.contains("\"device_name\":\"书房电脑\"")) { rawJson }
+        assert(rawJson.contains("\"mime_type\":\"image/png\"")) { rawJson }
+
         val decoded = P2pProtocol.readManifest(ByteArrayInputStream(bytes))
         assertEquals(manifest, decoded)
+    }
+
+    @Test
+    fun `manifest decodes legacy camelCase payloads for backwards compatibility`() {
+        val legacyJson = """
+            {
+              "version": 1,
+              "sessionId": "session-legacy",
+              "ticket": "dGlja2V0",
+              "deviceId": "cn:old-phone",
+              "deviceFingerprint": "${"cd".repeat(32)}",
+              "deviceName": "旧手机",
+              "files": [{"name": "a.jpg", "size": 12, "mimeType": "image/jpeg"}]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val framed = ByteBuffer.allocate(4 + legacyJson.size)
+            .order(ByteOrder.BIG_ENDIAN)
+            .putInt(legacyJson.size)
+            .put(legacyJson)
+            .array()
+
+        val decoded = P2pProtocol.readManifest(ByteArrayInputStream(framed))
+        assertEquals("session-legacy", decoded.sessionId)
+        assertEquals("cn:old-phone", decoded.deviceId)
+        assertEquals("cd".repeat(32), decoded.deviceFingerprint)
+        assertEquals("旧手机", decoded.deviceName)
+        assertEquals("image/jpeg", decoded.files.single().mimeType)
     }
 
     @Test
