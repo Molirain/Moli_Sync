@@ -99,10 +99,10 @@ Android 客户端用“文字 / 图片 / 文件”三栏实现这套规则。服
 | 组件 | Tag | 触发 |
 | --- | --- | --- |
 | 服务端 | `server-v0.5.4` | 构建 `molisync-server` 镜像 |
-| Windows | `desktop-v0.5.2` | 构建并发布便携版 zip |
-| Android | `android-v0.5.4` | 签名并发布 APK |
+| Windows | `desktop-v0.5.3` | 构建并发布便携版 zip |
+| Android | `android-v0.5.5` | 签名并发布 APK |
 
-- 上面三个 tag 是当前实际发布版本，补丁号各自独立递增：本次三端同时修复了 P2P 互操作与中继通道，服务端与 Android 升级至 `0.5.4`，Windows 升级至 `desktop-v0.5.2`。
+- 上面三个 tag 是当前实际发布版本，补丁号各自独立递增：本次为双端客户端新增应用内直接下载与升级能力，Windows 升级至 `desktop-v0.5.3`，Android 升级至 `android-v0.5.5`，服务端未改动仍保持 `server-v0.5.4`。
 - 没有全局 `v*` tag：`v*` 不再触发任何构建，避免改一端连带发全量。
 - 客户端只在自己的命名空间里找 release（`desktop-v` / `android-v`），所以服务端或另一端的发布不会误报升级。
 - 升级提示依赖 GitHub Releases 的匿名读取，**仓库必须公开**；未公开时客户端静默不提示，服务端日志会写明原因。

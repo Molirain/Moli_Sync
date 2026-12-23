@@ -99,10 +99,10 @@ All components share a MAJOR.MINOR baseline (the protocol-compatibility generati
 | Component | Tag | Builds |
 | --- | --- | --- |
 | Server | `server-v0.5.4` | `molisync-server` image |
-| Windows | `desktop-v0.5.2` | Portable zip release |
-| Android | `android-v0.5.4` | Signed APK release |
+| Windows | `desktop-v0.5.3` | Portable zip release |
+| Android | `android-v0.5.5` | Signed APK release |
 
-- The three tags above are the current releases and deliberately differ because each component advances its own patch number independently: Windows moved to `desktop-v0.5.2` while Server and Android moved to `0.5.4`.
+- The three tags above are the current releases and deliberately differ because each component advances its own patch number independently: Windows moved to `desktop-v0.5.3` and Android moved to `android-v0.5.5` for in-app updates, while Server remains on `server-v0.5.4`.
 - There is no umbrella `v*` tag; `v*` triggers nothing, so a single-client fix cannot publish everything.
 - Each client only reads its own namespace (`desktop-v` / `android-v`), so a server or sibling release never shows up as an update.
 - Update prompts use GitHub Releases, which requires a **public** repository. On a private repository clients stay silent and the server log states why.
