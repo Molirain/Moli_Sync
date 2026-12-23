@@ -81,7 +81,7 @@ The Android client implements this model in three tabs (text, images, files). Th
 | Durable text/image/file records: SQLite metadata, blob directory, Range download, owner-only delete, Docker volume | Implemented |
 | Protocol definition for sync records, P2P tickets, relay and data frames | Implemented; `proto/sync.proto` matches the JSON wire format |
 | P2P signalling: single-use 32-byte session tickets, candidate pool distribution, relay URL | Implemented |
-| P2P relay: connection pairing, `io.Copy` forwarding with no disk writes, 15 s pairing timeout | Implemented |
+| P2P relay: WebSocket stream upgrade (reverse-proxy safe) + legacy hijack fallback, distinct-device pairing, `io.Copy` forwarding with no disk writes, 30 s pairing timeout | Implemented |
 | Windows P2P listener/sender, Happy Eyeballs candidate race, relay fallback, online devices with IP details | Implemented |
 | Android P2P listener/sender, relay fallback, MediaStore archiving, custom device name, long-press actions | Implemented |
 | Windows Avalonia desktop UI, automatic Windows-store certificate selection, three-tab cloud sync, image thumbnails and viewer, Range download, data-directory migration and autostart | Implemented |
@@ -98,11 +98,11 @@ All components share a MAJOR.MINOR baseline (the protocol-compatibility generati
 
 | Component | Tag | Builds |
 | --- | --- | --- |
-| Server | `server-v0.5.3` | `molisync-server` image |
-| Windows | `desktop-v0.5.1` | Portable zip release |
-| Android | `android-v0.5.3` | Signed APK release |
+| Server | `server-v0.5.4` | `molisync-server` image |
+| Windows | `desktop-v0.5.2` | Portable zip release |
+| Android | `android-v0.5.4` | Signed APK release |
 
-- The three tags above are the current releases and deliberately differ: the 0.5.3 server and Android fixes did not touch the desktop client, so `desktop-v0.5.1` stays the newest Windows build.
+- The three tags above are the current releases and deliberately differ because each component advances its own patch number independently: Windows moved to `desktop-v0.5.2` while Server and Android moved to `0.5.4`.
 - There is no umbrella `v*` tag; `v*` triggers nothing, so a single-client fix cannot publish everything.
 - Each client only reads its own namespace (`desktop-v` / `android-v`), so a server or sibling release never shows up as an update.
 - Update prompts use GitHub Releases, which requires a **public** repository. On a private repository clients stay silent and the server log states why.

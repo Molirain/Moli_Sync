@@ -81,7 +81,7 @@ Android 客户端用“文字 / 图片 / 文件”三栏实现这套规则。服
 | 云端持久化：SQLite 元数据、blob 目录、Range 下载、仅发送者可删除、Docker 卷 | 已实现 |
 | 同步记录、P2P 票据、中继与数据帧的协议定义 | 已实现（`proto/sync.proto` 与 JSON 线上格式一致） |
 | P2P 信令：一次性 32 字节会话票据、在线设备候选地址下发、中继地址 | 已实现 |
-| P2P 中继：连接配对 + `io.Copy` 零落盘双向转发、15 秒配对超时 | 已实现 |
+| P2P 中继：WebSocket 升级转发（兼容反代）+ 旧版劫持兼容、异设备配对 + `io.Copy` 零落盘双向转发、30 秒配对超时 | 已实现 |
 | Windows P2P 监听/发送、Happy Eyeballs 并发探测、中继回退、在线设备与 IP 详情 | 已实现 |
 | Android P2P 监听/发送、中继回退、MediaStore 归档、设备名称、长按操作 | 已实现 |
 | Windows Avalonia 桌面界面、自动读取系统证书、三栏云同步、图片缩略图与查看器、Range 下载、数据目录迁移与开机自启 | 已实现 |
@@ -98,11 +98,11 @@ Android 客户端用“文字 / 图片 / 文件”三栏实现这套规则。服
 
 | 组件 | Tag | 触发 |
 | --- | --- | --- |
-| 服务端 | `server-v0.5.3` | 构建 `molisync-server` 镜像 |
-| Windows | `desktop-v0.5.1` | 构建并发布便携版 zip |
-| Android | `android-v0.5.3` | 签名并发布 APK |
+| 服务端 | `server-v0.5.4` | 构建 `molisync-server` 镜像 |
+| Windows | `desktop-v0.5.2` | 构建并发布便携版 zip |
+| Android | `android-v0.5.4` | 签名并发布 APK |
 
-- 上面三个 tag 是当前实际发布版本，故意不一致：0.5.3 的服务端与安卓修复没有动桌面端，所以 Windows 仍停在 `desktop-v0.5.1`。
+- 上面三个 tag 是当前实际发布版本，补丁号各自独立递增：本次三端同时修复了 P2P 互操作与中继通道，服务端与 Android 升级至 `0.5.4`，Windows 升级至 `desktop-v0.5.2`。
 - 没有全局 `v*` tag：`v*` 不再触发任何构建，避免改一端连带发全量。
 - 客户端只在自己的命名空间里找 release（`desktop-v` / `android-v`），所以服务端或另一端的发布不会误报升级。
 - 升级提示依赖 GitHub Releases 的匿名读取，**仓库必须公开**；未公开时客户端静默不提示，服务端日志会写明原因。
