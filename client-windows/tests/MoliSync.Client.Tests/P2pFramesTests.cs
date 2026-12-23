@@ -105,4 +105,42 @@ public sealed class P2pFramesTests
         await Assert.ThrowsAsync<InvalidDataException>(
             () => P2pFrames.ReadManifestAsync(buffer, CancellationToken.None));
     }
+
+    [Fact]
+    public async Task AsyncFrameWritersRoundTripWithBlake3Hash()
+    {
+        var payload = Encoding.UTF8.GetBytes("async p2p payload with blake3");
+        var hash = MoliSync.Client.Security.Blake3.Hash(payload);
+
+        using var buffer = new MemoryStream();
+        await P2pFrames.WriteDataAsync(buffer, 1, 2048, hash, payload, CancellationToken.None);
+        await P2pFrames.WriteAckAsync(buffer, 1, CancellationToken.None);
+        await P2pFrames.WriteAbortAsync(buffer, 1, "done", CancellationToken.None);
+
+        buffer.Position = 0;
+        var data = await P2pFrames.ReadAsync(buffer, CancellationToken.None);
+        Assert.Equal(P2pFrameType.Data, data.Type);
+        Assert.Equal(1, data.FileIndex);
+        Assert.Equal(2048, data.Offset);
+        Assert.Equal(hash, data.Hash);
+        Assert.Equal(payload, data.Payload);
+
+        var ack = await P2pFrames.ReadAsync(buffer, CancellationToken.None);
+        Assert.Equal(P2pFrameType.FileAck, ack.Type);
+        Assert.Equal(1, ack.FileIndex);
+
+        var abort = await P2pFrames.ReadAsync(buffer, CancellationToken.None);
+        Assert.Equal(P2pFrameType.Abort, abort.Type);
+        Assert.Equal("done", Encoding.UTF8.GetString(abort.Payload));
+    }
+
+    [Fact]
+    public void BuildRelayWebSocketUriPreservesSubPathAndUsesWss()
+    {
+        var root = P2pSender.BuildRelayWebSocketUri(new Uri("https://sync.example.com:8443/"), "/api/v1/relay/abc");
+        Assert.Equal("wss://sync.example.com:8443/api/v1/relay/abc", root.AbsoluteUri);
+
+        var sub = P2pSender.BuildRelayWebSocketUri(new Uri("https://sync.example.com/molisync/"), "/api/v1/relay/abc");
+        Assert.Equal("wss://sync.example.com/molisync/api/v1/relay/abc", sub.AbsoluteUri);
+    }
 }

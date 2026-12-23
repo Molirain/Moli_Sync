@@ -43,4 +43,26 @@ public sealed class LocalEndpointsTests
         });
         Assert.True(endpoints.Count <= 8);
     }
+
+    [Theory]
+    [InlineData("vEthernet (WSL (Hyper-V firewall))", "Hyper-V Virtual Ethernet Adapter", true)]
+    [InlineData("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter", true)]
+    [InlineData("VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter for VMnet8", true)]
+    [InlineData("Wi-Fi", "Intel(R) Wi-Fi 6E AX211", false)]
+    [InlineData("Tailscale", "Tailscale Tunnel", false)]
+    public void VirtualHostSwitchesAreFilteredOut(string name, string description, bool expected)
+    {
+        Assert.Equal(
+            expected,
+            LocalEndpoints.IsVirtualHostSwitch(name.ToLowerInvariant(), description.ToLowerInvariant()));
+    }
+
+    [Theory]
+    [InlineData("100.64.0.1", true)]
+    [InlineData("100.127.255.254", true)]
+    [InlineData("192.168.1.10", false)]
+    public void CarrierGradeNatAddressesClassifyAsVpn(string ip, bool expected)
+    {
+        Assert.Equal(expected, LocalEndpoints.IsCarrierGradeNat(IPAddress.Parse(ip)));
+    }
 }

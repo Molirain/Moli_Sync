@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text;
 using System.Text.Json;
 using MoliSync.Client.Sync;
 
@@ -32,6 +33,22 @@ public static class P2pFrames
 
     private static readonly byte[] ZeroHash = new byte[HashSize];
 
+    private static byte[] BuildHeader(byte type, int fileIndex, long offset, int payloadLength, ReadOnlySpan<byte> hash)
+    {
+        if (hash.Length != HashSize)
+        {
+            throw new ArgumentException($"hash must be {HashSize} bytes", nameof(hash));
+        }
+
+        var header = new byte[HeaderSize];
+        header[0] = type;
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(1), fileIndex);
+        BinaryPrimitives.WriteInt64BigEndian(header.AsSpan(5), offset);
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(13), payloadLength);
+        hash.CopyTo(header.AsSpan(17));
+        return header;
+    }
+
     public static void Write(
         Stream output,
         byte type,
@@ -40,12 +57,7 @@ public static class P2pFrames
         ReadOnlySpan<byte> hash,
         ReadOnlySpan<byte> payload)
     {
-        var header = new byte[HeaderSize];
-        header[0] = type;
-        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(1), fileIndex);
-        BinaryPrimitives.WriteInt64BigEndian(header.AsSpan(5), offset);
-        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(13), payload.Length);
-        hash.CopyTo(header.AsSpan(17));
+        var header = BuildHeader(type, fileIndex, offset, payload.Length, hash);
         output.Write(header);
         if (!payload.IsEmpty)
         {
@@ -53,20 +65,62 @@ public static class P2pFrames
         }
     }
 
-    public static void WriteData(Stream output, int fileIndex, long offset, byte[] hash, byte[] payload)
+    public static async ValueTask WriteAsync(
+        Stream output,
+        byte type,
+        int fileIndex,
+        long offset,
+        ReadOnlyMemory<byte> hash,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken)
     {
-        Write(output, P2pFrameType.Data, fileIndex, offset, hash, payload);
+        var header = BuildHeader(type, fileIndex, offset, payload.Length, hash.Span);
+        await output.WriteAsync(header, cancellationToken).ConfigureAwait(false);
+        if (!payload.IsEmpty)
+        {
+            await output.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    public static void WriteAck(Stream output, int fileIndex)
-    {
+    public static void WriteData(Stream output, int fileIndex, long offset, byte[] hash, byte[] payload) =>
+        Write(output, P2pFrameType.Data, fileIndex, offset, hash, payload);
+
+    public static ValueTask WriteDataAsync(
+        Stream output,
+        int fileIndex,
+        long offset,
+        ReadOnlyMemory<byte> hash,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken) =>
+        WriteAsync(output, P2pFrameType.Data, fileIndex, offset, hash, payload, cancellationToken);
+
+    public static void WriteAck(Stream output, int fileIndex) =>
         Write(output, P2pFrameType.FileAck, fileIndex, 0, ZeroHash, ReadOnlySpan<byte>.Empty);
-    }
+
+    public static ValueTask WriteAckAsync(Stream output, int fileIndex, CancellationToken cancellationToken) =>
+        WriteAsync(output, P2pFrameType.FileAck, fileIndex, 0, ZeroHash, ReadOnlyMemory<byte>.Empty, cancellationToken);
 
     public static void WriteAbort(Stream output, int fileIndex, string reason)
     {
-        var payload = System.Text.Encoding.UTF8.GetBytes(reason.Length > 1024 ? reason[..1024] : reason);
+        var payload = EncodeAbortReason(reason);
         Write(output, P2pFrameType.Abort, fileIndex, 0, ZeroHash, payload);
+    }
+
+    public static ValueTask WriteAbortAsync(
+        Stream output,
+        int fileIndex,
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        var payload = EncodeAbortReason(reason);
+        return WriteAsync(output, P2pFrameType.Abort, fileIndex, 0, ZeroHash, payload, cancellationToken);
+    }
+
+    private static byte[] EncodeAbortReason(string reason)
+    {
+        var text = string.IsNullOrEmpty(reason) ? "transfer aborted" : reason;
+        var encoded = Encoding.UTF8.GetBytes(text);
+        return encoded.Length <= 1024 ? encoded : encoded[..1024];
     }
 
     public static async Task<P2pFrame> ReadAsync(Stream input, CancellationToken cancellationToken)
@@ -104,8 +158,8 @@ public static class P2pFrames
         }
         var header = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(header, payload.Length);
-        output.Write(header);
-        output.Write(payload);
+        await output.WriteAsync(header, cancellationToken).ConfigureAwait(false);
+        await output.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 

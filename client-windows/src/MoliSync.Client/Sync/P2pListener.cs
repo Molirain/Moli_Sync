@@ -15,14 +15,16 @@ namespace MoliSync.Client.Sync;
 /// Inbound P2P listener. It binds an ephemeral TLS port, advertises it through
 /// the control plane, and accepts a connection only when the sender proves the
 /// server-issued session ticket and its certificate fingerprint matches the
-/// DeviceID in the manifest.
+/// authoritative sender fingerprint from the control plane.
 /// </summary>
 public sealed class P2pListener : IAsyncDisposable
 {
+    private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
+
     private readonly ClientIdentity _identity;
     private readonly string _dataDirectory;
     private readonly IClientLog _log;
-    private readonly ConcurrentDictionary<string, P2pSession> _pending = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PendingSession> _pending = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _cancellation = new();
     private Func<P2pSession, CancellationToken, Task<Stream>>? _relayOpener;
     private Func<string> _selfDeviceId = () => string.Empty;
@@ -73,13 +75,25 @@ public sealed class P2pListener : IAsyncDisposable
         {
             return;
         }
-        _pending[session.SessionId] = session;
+
+        var relayCts = CancellationTokenSource.CreateLinkedTokenSource(_cancellation.Token);
+        var entry = new PendingSession(session, relayCts);
+        if (_pending.TryRemove(session.SessionId, out var existing))
+        {
+            existing.CancelRelay();
+        }
+        _pending[session.SessionId] = entry;
+
         if (_pending.Count > 32)
         {
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            foreach (var pair in _pending.Where(pair => pair.Value.ExpiresAt > 0 && pair.Value.ExpiresAt < now))
+            foreach (var pair in _pending.Where(pair =>
+                         pair.Value.Session.ExpiresAt > 0 && pair.Value.Session.ExpiresAt < now))
             {
-                _pending.TryRemove(pair.Key, out _);
+                if (_pending.TryRemove(pair.Key, out var expired))
+                {
+                    expired.CancelRelay();
+                }
             }
         }
 
@@ -88,7 +102,11 @@ public sealed class P2pListener : IAsyncDisposable
         var opener = _relayOpener;
         if (opener is not null && !string.IsNullOrEmpty(session.RelayUrl))
         {
-            _ = Task.Run(() => RelayStandbyAsync(session, opener, _cancellation.Token), CancellationToken.None);
+            _ = Task.Run(() => RelayStandbyAsync(entry, opener, relayCts.Token), CancellationToken.None);
+        }
+        else
+        {
+            entry.DisposeRelayCts();
         }
     }
 
@@ -100,13 +118,15 @@ public sealed class P2pListener : IAsyncDisposable
         _relayOpener = opener ?? throw new ArgumentNullException(nameof(opener));
 
     private async Task RelayStandbyAsync(
-        P2pSession session,
+        PendingSession entry,
         Func<P2pSession, CancellationToken, Task<Stream>> opener,
         CancellationToken cancellationToken)
     {
+        var session = entry.Session;
+        Stream? stream = null;
         try
         {
-            await using var stream = await opener(session, cancellationToken).ConfigureAwait(false);
+            stream = await opener(session, cancellationToken).ConfigureAwait(false);
             var manifest = await P2pFrames.ReadManifestAsync(stream, cancellationToken).ConfigureAwait(false);
             ValidateManifest(manifest);
             if (!string.Equals(manifest.SessionId, session.SessionId, StringComparison.Ordinal) ||
@@ -133,9 +153,25 @@ public sealed class P2pListener : IAsyncDisposable
         {
             // Shutdown or a direct connection won the race.
         }
+        catch (EndOfStreamException) when (cancellationToken.IsCancellationRequested || !_pending.ContainsKey(session.SessionId))
+        {
+            // Direct connection claimed the session or server closed idle standby.
+        }
         catch (Exception exception)
         {
-            _log.Debug($"P2P relay standby closed: {exception.Message}");
+            if (stream is not null)
+            {
+                await TrySendAbortAsync(stream, exception.Message).ConfigureAwait(false);
+            }
+            _log.Warn($"P2P relay standby failed for session {session.SessionId}: {exception.Message}");
+        }
+        finally
+        {
+            if (stream is not null)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+            entry.DisposeRelayCts();
         }
     }
 
@@ -167,19 +203,25 @@ public sealed class P2pListener : IAsyncDisposable
         using (client)
         await using (var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false))
         {
+            var tlsEstablished = false;
             try
             {
                 client.NoDelay = true;
-                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                using (var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
-                    ServerCertificate = _identity.Certificate,
-                    ClientCertificateRequired = true,
-                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                    CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                    // The TLS layer only proves key possession here; identity is
-                    // pinned to the ticket's DeviceID right below.
-                    RemoteCertificateValidationCallback = static (_, certificate, _, _) => certificate is not null,
-                }, cancellationToken).ConfigureAwait(false);
+                    handshakeCts.CancelAfter(HandshakeTimeout);
+                    await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _identity.Certificate,
+                        ClientCertificateRequired = true,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                        // The TLS layer only proves key possession here; identity is
+                        // pinned to the server-issued session fingerprint right below.
+                        RemoteCertificateValidationCallback = static (_, certificate, _, _) => certificate is not null,
+                    }, handshakeCts.Token).ConfigureAwait(false);
+                }
+                tlsEstablished = true;
 
                 var peer = ssl.RemoteCertificate as X509Certificate2;
                 if (peer is null)
@@ -187,13 +229,19 @@ public sealed class P2pListener : IAsyncDisposable
                     throw new InvalidDataException("peer did not present a client certificate");
                 }
 
-                var manifest = await P2pFrames.ReadManifestAsync(ssl, cancellationToken).ConfigureAwait(false);
+                P2pManifest manifest;
+                using (var manifestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    manifestCts.CancelAfter(HandshakeTimeout);
+                    manifest = await P2pFrames.ReadManifestAsync(ssl, manifestCts.Token).ConfigureAwait(false);
+                }
                 ValidateManifest(manifest);
 
-                if (!_pending.TryGetValue(manifest.SessionId, out var session))
+                if (!_pending.TryGetValue(manifest.SessionId, out var pending))
                 {
                     throw new InvalidDataException("no pending P2P session for this connection");
                 }
+                var session = pending.Session;
                 if (!string.Equals(session.ToDeviceId, _selfDeviceId(), StringComparison.Ordinal))
                 {
                     throw new InvalidDataException("session does not belong to this device");
@@ -205,9 +253,14 @@ public sealed class P2pListener : IAsyncDisposable
                 }
 
                 var fingerprint = Convert.ToHexString(SHA256.HashData(peer.RawData)).ToLowerInvariant();
-                var pinned = !string.IsNullOrWhiteSpace(manifest.DeviceFingerprint)
-                    ? manifest.DeviceFingerprint
-                    : manifest.DeviceId;
+                // Prefer the server-authoritative sender fingerprint from the
+                // control-plane ticket; fall back to the manifest only if the
+                // server did not populate it.
+                var pinned = !string.IsNullOrWhiteSpace(session.FromFingerprint)
+                    ? session.FromFingerprint
+                    : !string.IsNullOrWhiteSpace(manifest.DeviceFingerprint)
+                        ? manifest.DeviceFingerprint
+                        : manifest.DeviceId;
                 if (!DeviceView.IsFingerprint(pinned) ||
                     !string.Equals(fingerprint, pinned, StringComparison.OrdinalIgnoreCase))
                 {
@@ -217,10 +270,11 @@ public sealed class P2pListener : IAsyncDisposable
                 // Consume the ticket only after the sender proved both the secret
                 // and its certificate identity; the atomic remove also rejects a
                 // second concurrent connection for the same session.
-                if (!_pending.TryRemove(manifest.SessionId, out _))
+                if (!_pending.TryRemove(manifest.SessionId, out var claimed))
                 {
                     throw new InvalidDataException("session is already in use");
                 }
+                claimed.CancelRelay();
 
                 var saved = await ReceiveAsync(ssl, manifest, cancellationToken).ConfigureAwait(false);
                 foreach (var path in saved)
@@ -231,8 +285,26 @@ public sealed class P2pListener : IAsyncDisposable
             }
             catch (Exception exception)
             {
+                if (tlsEstablished)
+                {
+                    await TrySendAbortAsync(ssl, exception.Message).ConfigureAwait(false);
+                }
                 _log.Warn("P2P receive failed", exception);
             }
+        }
+    }
+
+    private static async Task TrySendAbortAsync(Stream stream, string reason)
+    {
+        try
+        {
+            using var abortCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await P2pFrames.WriteAbortAsync(stream, 0, reason, abortCts.Token).ConfigureAwait(false);
+            await stream.FlushAsync(abortCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort abort frame.
         }
     }
 
@@ -280,96 +352,123 @@ public sealed class P2pListener : IAsyncDisposable
 
         try
         {
-            for (var index = 0; index < manifest.Files.Count; index++)
+            try
             {
-                targets[index] = Path.Combine(staging, $"{index}-{Sanitize(manifest.Files[index].Name)}");
-                streams[index] = new FileStream(
-                    targets[index], FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
-                if (manifest.Files[index].Size == 0)
+                for (var index = 0; index < manifest.Files.Count; index++)
                 {
-                    // Empty files never produce a data frame, so they are complete on arrival.
-                    await streams[index].DisposeAsync().ConfigureAwait(false);
-                    completed++;
+                    targets[index] = Path.Combine(staging, $"{index}-{Sanitize(manifest.Files[index].Name)}");
+                    streams[index] = new FileStream(
+                        targets[index], FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
+                    if (manifest.Files[index].Size == 0)
+                    {
+                        // Empty files never produce a data frame, so they are complete on arrival.
+                        await streams[index].DisposeAsync().ConfigureAwait(false);
+                        completed++;
+                    }
+                }
+
+                while (completed < manifest.Files.Count)
+                {
+                    var frame = await P2pFrames.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
+                    switch (frame.Type)
+                    {
+                        case P2pFrameType.Data:
+                            if (frame.FileIndex < 0 || frame.FileIndex >= manifest.Files.Count)
+                            {
+                                throw new InvalidDataException("P2P frame index is invalid");
+                            }
+                            if (frame.Offset != written[frame.FileIndex])
+                            {
+                                throw new InvalidDataException("P2P frame offset is not contiguous");
+                            }
+                            if (!Blake3.IsAllZero(frame.Hash))
+                            {
+                                var actualHash = Blake3.Hash(frame.Payload);
+                                if (!Blake3.FixedTimeEquals(actualHash, frame.Hash))
+                                {
+                                    throw new InvalidDataException("P2P chunk BLAKE3 digest mismatch");
+                                }
+                            }
+                            await streams[frame.FileIndex]
+                                .WriteAsync(frame.Payload, cancellationToken)
+                                .ConfigureAwait(false);
+                            written[frame.FileIndex] += frame.Payload.Length;
+                            if (written[frame.FileIndex] > manifest.Files[frame.FileIndex].Size)
+                            {
+                                throw new InvalidDataException("P2P file exceeds its declared size");
+                            }
+                            if (written[frame.FileIndex] == manifest.Files[frame.FileIndex].Size)
+                            {
+                                await streams[frame.FileIndex].DisposeAsync().ConfigureAwait(false);
+                                completed++;
+                            }
+                            break;
+
+                        case P2pFrameType.Abort:
+                            throw new InvalidDataException(
+                                "sender aborted: " + System.Text.Encoding.UTF8.GetString(frame.Payload));
+
+                        default:
+                            throw new InvalidDataException("unknown P2P frame type");
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var fileStream in streams)
+                {
+                    if (fileStream is not null)
+                    {
+                        await fileStream.DisposeAsync().ConfigureAwait(false);
+                    }
                 }
             }
 
-            while (completed < manifest.Files.Count)
-            {
-                var frame = await P2pFrames.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
-                switch (frame.Type)
-                {
-                    case P2pFrameType.Data:
-                        if (frame.FileIndex < 0 || frame.FileIndex >= manifest.Files.Count)
-                        {
-                            throw new InvalidDataException("P2P frame index is invalid");
-                        }
-                        if (frame.Offset != written[frame.FileIndex])
-                        {
-                            throw new InvalidDataException("P2P frame offset is not contiguous");
-                        }
-                        await streams[frame.FileIndex]
-                            .WriteAsync(frame.Payload, cancellationToken)
-                            .ConfigureAwait(false);
-                        written[frame.FileIndex] += frame.Payload.Length;
-                        if (written[frame.FileIndex] > manifest.Files[frame.FileIndex].Size)
-                        {
-                            throw new InvalidDataException("P2P file exceeds its declared size");
-                        }
-                        if (written[frame.FileIndex] == manifest.Files[frame.FileIndex].Size)
-                        {
-                            await streams[frame.FileIndex].DisposeAsync().ConfigureAwait(false);
-                            completed++;
-                        }
-                        break;
-
-                    case P2pFrameType.Abort:
-                        throw new InvalidDataException(
-                            "sender aborted: " + System.Text.Encoding.UTF8.GetString(frame.Payload));
-
-                    default:
-                        throw new InvalidDataException("unknown P2P frame type");
-                }
-            }
-
+            var saved = new List<string>(manifest.Files.Count);
             for (var index = 0; index < manifest.Files.Count; index++)
             {
-                P2pFrames.WriteAck(stream, index);
+                var meta = manifest.Files[index];
+                if (written[index] != meta.Size)
+                {
+                    throw new InvalidDataException($"{meta.Name} was not received completely");
+                }
+                var destination = UniqueDestination(_dataDirectory, Sanitize(meta.Name));
+                File.Move(targets[index], destination, overwrite: false);
+                saved.Add(destination);
             }
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+            // Acknowledge after every file is safely moved into place. Older
+            // senders may close immediately after sending the last chunk, so a
+            // transport write error here must not discard already-saved files.
+            try
+            {
+                for (var index = 0; index < manifest.Files.Count; index++)
+                {
+                    await P2pFrames.WriteAckAsync(stream, index, cancellationToken).ConfigureAwait(false);
+                }
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ackError) when (!cancellationToken.IsCancellationRequested)
+            {
+                _log.Debug($"P2P FILE_ACK could not be sent (sender may have closed early): {ackError.Message}");
+            }
+
+            return saved;
         }
         finally
         {
-            foreach (var fileStream in streams)
+            if (Directory.Exists(staging))
             {
-                if (fileStream is not null)
+                try
                 {
-                    await fileStream.DisposeAsync().ConfigureAwait(false);
+                    Directory.Delete(staging, recursive: true);
+                }
+                catch (IOException)
+                {
+                    // Staging cleanup is best effort.
                 }
             }
         }
-
-        var saved = new List<string>(manifest.Files.Count);
-        for (var index = 0; index < manifest.Files.Count; index++)
-        {
-            var meta = manifest.Files[index];
-            if (written[index] != meta.Size)
-            {
-                throw new InvalidDataException($"{meta.Name} was not received completely");
-            }
-            var destination = UniqueDestination(_dataDirectory, Sanitize(meta.Name));
-            File.Move(targets[index], destination, overwrite: false);
-            saved.Add(destination);
-        }
-
-        try
-        {
-            Directory.Delete(staging, recursive: true);
-        }
-        catch (IOException)
-        {
-            // Staging cleanup is best effort.
-        }
-        return saved;
     }
 
     private static string UniqueDestination(string directory, string fileName)
@@ -408,6 +507,11 @@ public sealed class P2pListener : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _cancellation.Cancel();
+        foreach (var pair in _pending)
+        {
+            pair.Value.CancelRelay();
+        }
+        _pending.Clear();
         _listener?.Stop();
         _listener = null;
         if (_acceptLoop is not null)
@@ -422,5 +526,43 @@ public sealed class P2pListener : IAsyncDisposable
             }
         }
         _cancellation.Dispose();
+    }
+
+    private sealed class PendingSession
+    {
+        private int _canceled;
+        private int _disposed;
+        private readonly CancellationTokenSource _relayCts;
+
+        public PendingSession(P2pSession session, CancellationTokenSource relayCts)
+        {
+            Session = session;
+            _relayCts = relayCts;
+        }
+
+        public P2pSession Session { get; }
+
+        public void CancelRelay()
+        {
+            if (Interlocked.Exchange(ref _canceled, 1) == 0 && Volatile.Read(ref _disposed) == 0)
+            {
+                try
+                {
+                    _relayCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Standby task already exited and disposed the CTS.
+                }
+            }
+        }
+
+        public void DisposeRelayCts()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _relayCts.Dispose();
+            }
+        }
     }
 }

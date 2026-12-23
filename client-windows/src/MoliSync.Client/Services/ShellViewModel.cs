@@ -5,6 +5,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using MoliSync.Client.Logging;
+using MoliSync.Client.Net;
 using MoliSync.Client.Sync;
 
 namespace MoliSync.Client.Services;
@@ -325,7 +326,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
 
     public DeviceView? SelfDevice => Devices.Self;
 
-    public string Version => typeof(ShellViewModel).Assembly.GetName().Version?.ToString(3) ?? "0.5.1";
+    public string Version => typeof(ShellViewModel).Assembly.GetName().Version?.ToString(3) ?? "0.5.2";
 
     /// <summary>Banner text; null hides the banner entirely.</summary>
     public string? UpdateNotification
@@ -387,14 +388,17 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         _session.Dispatcher.PresenceChanged += OnPresence;
         _session.Dispatcher.RecordReceived += OnRecordReceived;
 
+        var welcome = session.Dispatcher.Welcome;
         var self = new DeviceView
         {
-            DeviceId = session.DeviceId,
+            DeviceId = welcome is { DeviceId.Length: > 0 } ? welcome.DeviceId : session.DeviceId,
+            Fingerprint = session.Identity.DeviceId,
             Name = Settings.DeviceName,
             Platform = "windows",
             CommonName = session.Identity.CommonName,
+            Endpoints = session.P2p.Endpoints().ToList(),
         };
-        Devices.Reset(self, Array.Empty<DeviceView>());
+        Devices.Reset(self, welcome?.Devices ?? Array.Empty<DeviceView>());
         StatusText = "已连接";
         OnPropertyChanged(nameof(Session));
         OnPropertyChanged(nameof(DeviceId));
@@ -681,7 +685,21 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             }
         }
 
+        void OnServerError(string code, string message)
+        {
+            if (code is "peer_unavailable" or "session_failed" or "not_registered" or "invalid_message")
+            {
+                var detail = string.Equals(code, "peer_unavailable", StringComparison.Ordinal)
+                    ? "目标设备当前不在线"
+                    : string.IsNullOrWhiteSpace(message)
+                        ? "服务器拒绝了 P2P 会话请求"
+                        : message;
+                completion.TrySetException(new InvalidOperationException(detail));
+            }
+        }
+
         session.Control.SessionTicketReceived += OnTicket;
+        session.Control.ServerErrorReceived += OnServerError;
         try
         {
             if (!await session.Control
@@ -691,25 +709,36 @@ public sealed class ShellViewModel : INotifyPropertyChanged
                 throw new InvalidOperationException("控制面未连接，无法协商 P2P 会话");
             }
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(8));
-            await using var registration = timeout.Token
-                .Register(static state => ((TaskCompletionSource<P2pSession>)state!).TrySetCanceled(), completion);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await using var cancelReg = cancellationToken.Register(
+                static state => ((TaskCompletionSource<P2pSession>)state!).TrySetCanceled(),
+                completion);
+            await using var timeoutReg = timeout.Token.Register(
+                static state => ((TaskCompletionSource<P2pSession>)state!).TrySetException(
+                    new TimeoutException("协商 P2P 会话超时，请确认目标设备在线后重试")),
+                completion);
 
             var ticket = await completion.Task.ConfigureAwait(true);
             var endpoints = ticket.Devices
                 .FirstOrDefault(device => string.Equals(device.DeviceId, target.DeviceId, StringComparison.Ordinal))
                 ?.Endpoints ?? target.Endpoints;
 
-            await session.CreateP2pSender()
+            var path = await session.CreateP2pSender()
                 .SendAsync(ticket, endpoints, paths, Settings.DeviceName, progress, cancellationToken)
                 .ConfigureAwait(true);
 
-            return $"已通过 P2P 发送到 {target.Name}";
+            var via = path switch
+            {
+                ConnectionPath.Lan => "局域网直连",
+                ConnectionPath.Vpn => "VPN 直连",
+                _ => "服务端中继",
+            };
+            return $"已通过 {via} 发送到 {target.Name}";
         }
         finally
         {
             session.Control.SessionTicketReceived -= OnTicket;
+            session.Control.ServerErrorReceived -= OnServerError;
         }
     }
 
@@ -789,9 +818,11 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             var self = new DeviceView
             {
                 DeviceId = welcome.DeviceId,
+                Fingerprint = _session?.Identity.DeviceId ?? string.Empty,
                 Name = Settings.DeviceName,
                 Platform = "windows",
                 CommonName = _session?.Identity.CommonName,
+                Endpoints = _session?.P2p.Endpoints().ToList() ?? new List<EndpointModel>(),
             };
             Devices.Reset(self, welcome.Devices);
             StatusText = "已连接";

@@ -58,13 +58,15 @@ public sealed record P2pSession(
     IReadOnlyList<DeviceView> Devices,
     string? RelayUrl,
     long ExpiresAt,
-    string ToFingerprint = "")
+    string ToFingerprint = "",
+    string FromFingerprint = "")
 {
     public bool IsExpired => ExpiresAt > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > ExpiresAt;
 }
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
+    PropertyNameCaseInsensitive = true,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(P2pManifest))]
 [JsonSerializable(typeof(SessionTicketMessage))]

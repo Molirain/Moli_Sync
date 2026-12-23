@@ -11,8 +11,8 @@ namespace MoliSync.Client.Sync;
 /// <summary>
 /// Long-lived WebSocket control-plane connection. Uses the client certificate
 /// object from the Windows store directly through SslStream (no key export),
-/// advertises the device, sends application heartbeats and reconnects with
-/// bounded exponential backoff and jitter.
+/// advertises the device, sends application heartbeats with fresh P2P
+/// endpoints, and reconnects with bounded exponential backoff and jitter.
 /// </summary>
 public sealed class ControlPlaneClient
 {
@@ -31,13 +31,16 @@ public sealed class ControlPlaneClient
     private readonly TimeSpan _connectTimeout;
     private long _heartbeatIntervalTicks = DefaultHeartbeat.Ticks;
     private readonly object _socketGate = new();
-    private ClientWebSocket? _activeSocket;
+    private ActiveConnection? _active;
 
-    /// <summary>Supplies the local P2P candidate addresses advertised in hello.</summary>
+    /// <summary>Supplies the local P2P candidate addresses advertised in hello and heartbeats.</summary>
     public Func<IReadOnlyList<EndpointModel>>? EndpointProvider { get; set; }
 
     /// <summary>Raised for every server-issued transfer ticket.</summary>
     public event Action<P2pSession>? SessionTicketReceived;
+
+    /// <summary>Raised when the server returns a control-plane error frame (code, message).</summary>
+    public event Action<string, string>? ServerErrorReceived;
 
     public ControlPlaneClient(
         ClientOptions options,
@@ -127,6 +130,7 @@ public sealed class ControlPlaneClient
         _log.Info($"control connection established for device {_identity.DeviceId}");
 
         using var sendGate = new SemaphoreSlim(1, 1);
+        var active = new ActiveConnection(socket, sendGate);
         var hello = new HelloMessage
         {
             Device = new DeviceDescriptor
@@ -138,7 +142,7 @@ public sealed class ControlPlaneClient
         };
         lock (_socketGate)
         {
-            _activeSocket = socket;
+            _active = active;
         }
         await SendAsync(socket, sendGate, hello, ProtocolJsonContext.Default.HelloMessage, cancellationToken)
             .ConfigureAwait(false);
@@ -153,9 +157,9 @@ public sealed class ControlPlaneClient
         {
             lock (_socketGate)
             {
-                if (ReferenceEquals(_activeSocket, socket))
+                if (ReferenceEquals(_active, active))
                 {
-                    _activeSocket = null;
+                    _active = null;
                 }
             }
             sessionCancellation.Cancel();
@@ -259,17 +263,24 @@ public sealed class ControlPlaneClient
             !string.IsNullOrWhiteSpace(envelope.FromDeviceId) &&
             !string.IsNullOrWhiteSpace(envelope.ToDeviceId))
         {
+            var devices = envelope.Devices ?? new List<DeviceView>();
+            var toFingerprint = devices
+                .FirstOrDefault(device => string.Equals(device.DeviceId, envelope.ToDeviceId, StringComparison.Ordinal))
+                ?.PinFingerprint ?? string.Empty;
+            var fromFingerprint = devices
+                .FirstOrDefault(device => string.Equals(device.DeviceId, envelope.FromDeviceId, StringComparison.Ordinal))
+                ?.PinFingerprint ?? string.Empty;
+
             var session = new P2pSession(
                 envelope.SessionId,
                 envelope.Ticket,
                 envelope.FromDeviceId,
                 envelope.ToDeviceId,
-                envelope.Devices ?? new List<DeviceView>(),
+                devices,
                 envelope.RelayUrl,
                 envelope.ExpiresAt ?? 0,
-                (envelope.Devices ?? new List<DeviceView>())
-                    .FirstOrDefault(device => string.Equals(device.DeviceId, envelope.ToDeviceId, StringComparison.Ordinal))
-                    ?.PinFingerprint ?? string.Empty);
+                toFingerprint,
+                fromFingerprint);
             try
             {
                 SessionTicketReceived?.Invoke(session);
@@ -277,6 +288,18 @@ public sealed class ControlPlaneClient
             catch (Exception exception)
             {
                 _log.Error("session ticket subscriber failed", exception);
+            }
+        }
+
+        if (string.Equals(envelope.Type, ProtocolTypes.Error, StringComparison.Ordinal))
+        {
+            try
+            {
+                ServerErrorReceived?.Invoke(envelope.Code ?? string.Empty, envelope.Message ?? string.Empty);
+            }
+            catch (Exception exception)
+            {
+                _log.Warn("server error subscriber failed", exception);
             }
         }
 
@@ -311,23 +334,32 @@ public sealed class ControlPlaneClient
         string? transferName,
         CancellationToken cancellationToken)
     {
-        ClientWebSocket? socket;
+        ActiveConnection? active;
         lock (_socketGate)
         {
-            socket = _activeSocket;
+            active = _active;
         }
-        if (socket is null || socket.State != WebSocketState.Open)
+        if (active is null || active.Socket.State != WebSocketState.Open)
         {
             return false;
         }
 
-        var payload = JsonSerializer.SerializeToUtf8Bytes(
-            new OpenSessionMessage { ToDeviceId = toDeviceId, TransferName = transferName },
-            ProtocolJsonContext.Default.OpenSessionMessage);
-        await socket
-            .SendAsync(payload.AsMemory(), WebSocketMessageType.Text, endOfMessage: true, cancellationToken)
-            .ConfigureAwait(false);
-        return true;
+        try
+        {
+            await SendAsync(
+                    active.Socket,
+                    active.SendGate,
+                    new OpenSessionMessage { ToDeviceId = toDeviceId, TransferName = transferName },
+                    ProtocolJsonContext.Default.OpenSessionMessage,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception exception) when (exception is ObjectDisposedException or InvalidOperationException or WebSocketException)
+        {
+            _log.Warn($"cannot send open_session: {exception.Message}");
+            return false;
+        }
     }
 
     private async Task HeartbeatLoopAsync(
@@ -342,10 +374,11 @@ public sealed class ControlPlaneClient
                 var interval = TimeSpan.FromTicks(Volatile.Read(ref _heartbeatIntervalTicks));
                 await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
 
+                var endpoints = EndpointProvider?.Invoke()?.ToList();
                 await SendAsync(
                         socket,
                         sendGate,
-                        new HeartbeatMessage(),
+                        new HeartbeatMessage { Endpoints = endpoints },
                         ProtocolJsonContext.Default.HeartbeatMessage,
                         cancellationToken)
                     .ConfigureAwait(false);
@@ -386,4 +419,6 @@ public sealed class ControlPlaneClient
             sendGate.Release();
         }
     }
+
+    private sealed record ActiveConnection(ClientWebSocket Socket, SemaphoreSlim SendGate);
 }

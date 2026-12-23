@@ -14,18 +14,23 @@ public static class UploadDialog
         return owner is null ? null : await window.ShowDialog<UploadMode?>(owner);
     }
 
-    public static async Task RunAsync(
+    /// <summary>
+    /// Runs an upload or P2P transfer inside a progress dialog. Returns true
+    /// when the transfer completed, or false when the user canceled it.
+    /// </summary>
+    public static async Task<bool> RunAsync(
         Window? owner,
         string title,
         Func<IProgress<UploadProgress>, CancellationToken, Task> action)
     {
         if (owner is null)
         {
-            return;
+            return false;
         }
 
         var window = new UploadProgressWindow(title, action);
         await window.ShowDialog(owner);
         window.ThrowIfFailed();
+        return !window.WasCanceled;
     }
 }

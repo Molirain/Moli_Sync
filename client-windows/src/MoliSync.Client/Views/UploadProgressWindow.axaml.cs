@@ -23,6 +23,8 @@ public partial class UploadProgressWindow : Window
         Opened += async (_, _) => await RunAsync();
     }
 
+    public bool WasCanceled { get; private set; }
+
     private async Task RunAsync()
     {
         var progress = new Progress<UploadProgress>(value =>
@@ -39,8 +41,9 @@ public partial class UploadProgressWindow : Window
             await _action(progress, _cancellation.Token);
             Close();
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (_cancellation.IsCancellationRequested)
         {
+            WasCanceled = true;
             Close();
         }
         catch (Exception exception)
@@ -65,4 +68,3 @@ public partial class UploadProgressWindow : Window
         _cancellation.Cancel();
     }
 }
-

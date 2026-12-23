@@ -80,11 +80,12 @@ public partial class ImagesPage : UserControl
             }
 
             var p2pTotal = paths.Sum(path => new FileInfo(path).Length);
+            string? summary = null;
             try
             {
-                await UploadDialog.RunAsync(owner, "P2P 发送图片", async (progress, cancellationToken) =>
+                var completed = await UploadDialog.RunAsync(owner, "P2P 发送图片", async (progress, cancellationToken) =>
                 {
-                    await shell.SendP2pAsync(
+                    summary = await shell.SendP2pAsync(
                         paths,
                         peer,
                         new Progress<long>(sent => progress.Report(new UploadProgress(
@@ -94,7 +95,7 @@ public partial class ImagesPage : UserControl
                             p2pTotal))),
                         cancellationToken);
                 });
-                shell.Notify($"已通过 P2P 发送到 {peer.Name}");
+                shell.Notify(completed ? (summary ?? $"已通过 P2P 发送到 {peer.Name}") : "已取消 P2P 发送");
             }
             catch (Exception exception)
             {
@@ -105,7 +106,7 @@ public partial class ImagesPage : UserControl
 
         try
         {
-            await UploadDialog.RunAsync(
+            var completed = await UploadDialog.RunAsync(
                 TopLevel.GetTopLevel(this) as Window,
                 "上传图片",
                 async (progress, cancellationToken) =>
@@ -121,7 +122,7 @@ public partial class ImagesPage : UserControl
                                 value.Total))),
                         cancellationToken);
                 });
-            shell.Notify("图片已保存到服务器");
+            shell.Notify(completed ? "图片已保存到服务器" : "已取消上传");
         }
         catch (Exception exception)
         {
