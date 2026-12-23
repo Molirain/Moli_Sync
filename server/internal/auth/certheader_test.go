@@ -220,6 +220,28 @@ func TestAuthenticateWorksWithoutClientCA(t *testing.T) {
 	}
 }
 
+func TestAuthenticateFallsBackToCertHeaderWhenNginxSendsSha1Fingerprint(t *testing.T) {
+	ca := newTestCA(t, "MoliSync Test CA")
+	certPEM := ca.issue(t, "phone-a", 9)
+
+	options := testOptions()
+	options.CertHeader = "X-Client-Cert"
+	middleware := newTestMiddleware(t, options, "127.0.0.0/8")
+
+	request := clientCertificateRequest(certPEM)
+	// Nginx's $ssl_client_fingerprint is 40-char SHA-1, not 64-char SHA-256.
+	request.Header.Set("X-Client-Fingerprint", strings.Repeat("12", 20))
+
+	identity, err := middleware.Authenticate(request)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	want := FingerprintOf(mustParsePEM(t, certPEM))
+	if identity.Fingerprint != want || identity.DeviceID != want {
+		t.Fatalf("got (%q, %q), want %q", identity.Fingerprint, identity.DeviceID, want)
+	}
+}
+
 func mustParsePEM(t *testing.T, value string) *x509.Certificate {
 	t.Helper()
 	block, _ := pem.Decode([]byte(value))

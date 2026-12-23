@@ -152,20 +152,28 @@ func (m *Middleware) Authenticate(r *http.Request) (Identity, error) {
 		return Identity{}, err
 	}
 	var fingerprint string
+	var fingerprintErr error
 	if rawFingerprint != "" {
-		fingerprint, err = NormalizeFingerprint(rawFingerprint)
-		if err != nil {
-			return Identity{}, &Error{
-				Status:  http.StatusUnauthorized,
-				Code:    "invalid_client_fingerprint",
-				Message: "client certificate fingerprint is not a SHA-256 digest",
-			}
-		}
+		fingerprint, fingerprintErr = NormalizeFingerprint(rawFingerprint)
 	}
 	if fingerprint == "" {
-		fingerprint, err = m.fingerprintFromCertHeader(r)
-		if err != nil {
-			return Identity{}, err
+		certFingerprint, certErr := m.fingerprintFromCertHeader(r)
+		if certErr != nil {
+			return Identity{}, certErr
+		}
+		if certFingerprint != "" {
+			// Nginx's $ssl_client_fingerprint is SHA-1 (40 hex chars). When
+			// CertHeader is also forwarded, derive SHA-256 from the certificate
+			// instead of failing on the non-SHA-256 fingerprint header.
+			fingerprint = certFingerprint
+			fingerprintErr = nil
+		}
+	}
+	if fingerprintErr != nil {
+		return Identity{}, &Error{
+			Status:  http.StatusUnauthorized,
+			Code:    "invalid_client_fingerprint",
+			Message: "client certificate fingerprint is not a SHA-256 digest",
 		}
 	}
 

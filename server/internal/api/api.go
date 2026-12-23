@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/molirain/molisync/server/internal/auth"
 	"github.com/molirain/molisync/server/internal/p2p"
 	"github.com/molirain/molisync/server/internal/store"
@@ -416,7 +418,24 @@ func handleBlob(deps Deps) http.HandlerFunc {
 // connection is impossible. Both participants authenticate with their usual
 // device identity and present the same 32-byte session ticket; the server then
 // copies bytes in both directions without ever buffering to disk.
+//
+// Clients should connect over WebSocket (Upgrade: websocket) so full-duplex
+// relay streams traverse Nginx, Caddy and other HTTP/1.1 reverse proxies
+// identically to /api/v1/ws. A legacy raw HTTP/1.1 hijack path is retained for
+// direct connections from older clients.
 func handleRelay(deps Deps) http.HandlerFunc {
+	upgrader := websocket.Upgrader{
+		HandshakeTimeout: 10 * time.Second,
+		ReadBufferSize:   64 * 1024,
+		WriteBufferSize:  64 * 1024,
+		CheckOrigin: func(r *http.Request) bool {
+			if deps.Hub != nil {
+				return deps.Hub.CheckOrigin(r)
+			}
+			return strings.TrimSpace(r.Header.Get("Origin")) == ""
+		},
+	}
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		identity, ok := auth.FromContext(r.Context())
 		if !ok {
@@ -440,38 +459,68 @@ func handleRelay(deps Deps) http.HandlerFunc {
 			return
 		}
 
-		hijacker, ok := w.(http.Hijacker)
-		if !ok {
-			writeAPIError(w, http.StatusInternalServerError, "relay_unsupported", "connection cannot be upgraded")
-			return
-		}
-		conn, buffer, err := hijacker.Hijack()
-		if err != nil {
-			deps.Logger.Warn("relay hijack failed", "session_id", session.ID, "error", err)
-			return
+		var conn net.Conn
+		mode := "raw"
+		if websocket.IsWebSocketUpgrade(r) {
+			wsConn, upgradeErr := upgrader.Upgrade(w, r, nil)
+			if upgradeErr != nil {
+				deps.Logger.Warn("relay websocket upgrade failed", "session_id", session.ID, "error", upgradeErr)
+				return
+			}
+			conn = p2p.NewWebSocketConn(wsConn)
+			mode = "websocket"
+		} else {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				writeAPIError(w, http.StatusInternalServerError, "relay_unsupported", "connection cannot be upgraded")
+				return
+			}
+			hijacked, buffer, hijackErr := hijacker.Hijack()
+			if hijackErr != nil {
+				deps.Logger.Warn("relay hijack failed", "session_id", session.ID, "error", hijackErr)
+				return
+			}
+
+			_, _ = buffer.WriteString(
+				"HTTP/1.1 200 OK\r\n" +
+					"Content-Type: application/octet-stream\r\n" +
+					"Cache-Control: no-store\r\n" +
+					"X-Content-Type-Options: nosniff\r\n" +
+					"Connection: close\r\n\r\n")
+			if flushErr := buffer.Flush(); flushErr != nil {
+				hijacked.Close()
+				return
+			}
+
+			// A client may pipeline the data plane manifest into the same packet;
+			// preserve anything the HTTP layer already buffered.
+			conn = hijacked
+			if buffered := buffer.Reader.Buffered(); buffered > 0 {
+				conn = &bufferedConn{Conn: hijacked, reader: buffer.Reader}
+			}
 		}
 
-		_, _ = buffer.WriteString(
-			"HTTP/1.1 200 OK\r\n" +
-				"Content-Type: application/octet-stream\r\n" +
-				"Cache-Control: no-store\r\n" +
-				"X-Content-Type-Options: nosniff\r\n" +
-				"Connection: close\r\n\r\n")
-		if err := buffer.Flush(); err != nil {
-			conn.Close()
-			return
-		}
+		deps.Logger.Info("relay stream opened",
+			"session_id", session.ID,
+			"device_id", identity.DeviceID,
+			"mode", mode,
+		)
 
-		// A client may pipeline the data plane manifest into the same packet;
-		// preserve anything the HTTP layer already buffered.
-		if buffered := buffer.Reader.Buffered(); buffered > 0 {
-			conn = &bufferedConn{Conn: conn, reader: buffer.Reader}
-		}
+		bridgeCtx, cancel := context.WithDeadline(r.Context(), session.ExpiresAt)
+		defer cancel()
 
-		deps.Logger.Info("relay stream opened", "session_id", session.ID, "device_id", identity.DeviceID)
-		if err := deps.Relay.Bridge(session.ID, conn); err != nil {
-			deps.Logger.Warn("relay stream failed", "session_id", session.ID, "error", err)
-			conn.Close()
+		onPaired := func() {
+			// Consume the one-time session ticket once both distinct peers match.
+			deps.Sessions.Close(session.ID)
+		}
+		if err := deps.Relay.Bridge(bridgeCtx, session.ID, identity.DeviceID, conn, onPaired); err != nil {
+			deps.Logger.Warn("relay stream failed",
+				"session_id", session.ID,
+				"device_id", identity.DeviceID,
+				"mode", mode,
+				"error", err,
+			)
+			_ = conn.Close()
 		}
 	}
 }

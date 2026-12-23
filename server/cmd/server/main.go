@@ -226,7 +226,7 @@ func serve(cfg *config.Config, logger *slog.Logger) error {
 		Hub:       hub,
 		Store:     records,
 		Sessions:  sessions,
-		Relay:     p2p.NewRelay(15*time.Second, logger),
+		Relay:     p2p.NewRelay(30*time.Second, logger),
 		Telemetry: reporter,
 		Thumbs:    thumbs,
 		Updates:   updates,

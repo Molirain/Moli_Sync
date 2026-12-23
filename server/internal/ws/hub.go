@@ -512,6 +512,12 @@ func (h *Hub) closeDevice(deviceID string, code int, reason string) {
 	}
 }
 
+// CheckOrigin enforces the configured browser origin allow-list while allowing
+// native clients that omit the Origin header.
+func (h *Hub) CheckOrigin(r *http.Request) bool {
+	return h.checkOrigin(r)
+}
+
 func (h *Hub) checkOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
