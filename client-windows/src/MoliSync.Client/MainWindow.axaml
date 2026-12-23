@@ -95,7 +95,10 @@
             <TextBlock Grid.Column="1" x:Name="UpdateBannerText" Margin="9,0,0,0"
                        VerticalAlignment="Center" FontSize="12" Foreground="#45512A"
                        TextTrimming="CharacterEllipsis" />
-            <Button Grid.Column="2" Classes="small" Click="UpdateBannerDownload_OnClick">前往下载</Button>
+            <Button Grid.Column="2" x:Name="UpdateBannerActionButton" Classes="small"
+                    Content="{Binding UpdateButtonText}"
+                    IsEnabled="{Binding !IsDownloadingUpdate}"
+                    Click="UpdateBannerDownload_OnClick" />
             <Button Grid.Column="3" Classes="icon" Click="UpdateBannerClose_OnClick" ToolTip.Tip="忽略"
                     Margin="6,0,0,0">
               <PathIcon Data="M6,6 L18,18 M18,6 L6,18" Width="11" Height="11" />

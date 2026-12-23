@@ -191,4 +191,67 @@ public sealed class UpdateCheckerTests : IDisposable
         Assert.False(UpdateChecker.IsSemVer("0.5.1.2"));
         Assert.False(UpdateChecker.IsSemVer("dev"));
     }
+
+    [Fact]
+    public async Task ParsesDesktopZipAssetAndSha256Digest()
+    {
+        const string digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        var payload = $$"""
+        [
+          {
+            "tag_name": "desktop-v0.5.3",
+            "html_url": "https://github.com/Molirain/Moli_Sync/releases/tag/desktop-v0.5.3",
+            "assets": [
+              {
+                "name": "checksums.txt",
+                "browser_download_url": "https://github.com/Molirain/Moli_Sync/releases/download/desktop-v0.5.3/checksums.txt",
+                "size": 128
+              },
+              {
+                "name": "MoliSync-Windows-0.5.3.zip",
+                "browser_download_url": "https://github.com/Molirain/Moli_Sync/releases/download/desktop-v0.5.3/MoliSync-Windows-0.5.3.zip",
+                "size": 12345678,
+                "digest": "sha256:{{digest.ToUpperInvariant()}}"
+              }
+            ]
+          }
+        ]
+        """;
+
+        var handler = new StubHandler(_ => Json(payload));
+        var checker = CreateChecker(handler);
+
+        var release = await checker.CheckAsync(force: true, CancellationToken.None);
+
+        Assert.NotNull(release);
+        Assert.Equal("0.5.3", release!.Version);
+        Assert.Equal("MoliSync-Windows-0.5.3.zip", release.AssetName);
+        Assert.Equal(12345678, release.AssetSize);
+        Assert.Equal(
+            "https://github.com/Molirain/Moli_Sync/releases/download/desktop-v0.5.3/MoliSync-Windows-0.5.3.zip",
+            release.DownloadUrl);
+        Assert.Equal(digest, release.Sha256);
+
+        // Cache round-trip must preserve asset download metadata as well.
+        var second = CreateChecker(handler);
+        var cached = await second.CheckAsync(force: false, CancellationToken.None);
+        Assert.Equal(1, handler.Calls);
+        Assert.NotNull(cached);
+        Assert.Equal(release.DownloadUrl, cached!.DownloadUrl);
+        Assert.Equal(release.AssetName, cached.AssetName);
+        Assert.Equal(release.AssetSize, cached.AssetSize);
+        Assert.Equal(release.Sha256, cached.Sha256);
+    }
+
+    [Theory]
+    [InlineData("sha256:AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB", "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb")]
+    [InlineData("aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb", "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb")]
+    [InlineData("sha256:tooshort", null)]
+    [InlineData("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void ParseSha256DigestNormalizesOrRejects(string? input, string? expected)
+    {
+        Assert.Equal(expected, UpdateChecker.ParseSha256Digest(input));
+    }
 }

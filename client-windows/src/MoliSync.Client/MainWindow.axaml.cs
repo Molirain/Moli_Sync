@@ -45,6 +45,7 @@ public partial class MainWindow : Window
         _shell.PropertyChanged += Shell_OnPropertyChanged;
         _settingsPage.SettingsChanged += SettingsPage_OnSettingsChanged;
         _settingsPage.ReconfigureRequested += SettingsPage_OnReconfigureRequested;
+        _settingsPage.ApplyUpdateRequested += SettingsPage_OnApplyUpdateRequested;
 
         _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _toastTimer.Tick += (_, _) =>
@@ -310,7 +311,7 @@ public partial class MainWindow : Window
 
     private void Shell_OnPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is not (nameof(ShellViewModel.HasUpdateNotification) or null))
+        if (e.PropertyName is not (nameof(ShellViewModel.HasUpdateNotification) or nameof(ShellViewModel.UpdateNotification) or null))
         {
             return;
         }
@@ -322,7 +323,29 @@ public partial class MainWindow : Window
         _shell.DismissUpdate();
 
     private void UpdateBannerDownload_OnClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e) =>
+        _ = HandleUpdateActionAsync();
+
+    private void SettingsPage_OnApplyUpdateRequested(object? sender, EventArgs e) =>
+        _ = HandleUpdateActionAsync();
+
+    private async Task HandleUpdateActionAsync()
+    {
+        if (_shell.IsDesktopUpdateReady)
+        {
+            if (_shell.TryApplyStagedDesktopUpdate(out var error))
+            {
+                await ShutdownAsync();
+                Environment.Exit(0);
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(error))
+            {
+                _shell.Notify(error);
+                return;
+            }
+        }
         OpenExternal(_shell.UpdateUrl);
+    }
 
     internal static void OpenExternal(string? url)
     {
@@ -380,7 +403,7 @@ public partial class MainWindow : Window
         if (_shell.Session is { } session)
         {
             _shell.Detach();
-            await session.DisposeAsync();
+            await Task.WhenAny(session.DisposeAsync().AsTask(), Task.Delay(1500));
         }
         Close();
     }

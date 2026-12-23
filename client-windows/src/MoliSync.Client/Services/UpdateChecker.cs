@@ -12,7 +12,11 @@ public sealed record UpdateRelease(
     string Tag,
     string Url,
     string? Notes,
-    DateTimeOffset PublishedAt);
+    DateTimeOffset PublishedAt,
+    string? DownloadUrl = null,
+    string? AssetName = null,
+    long AssetSize = 0,
+    string? Sha256 = null);
 
 /// <summary>
 /// Looks for a newer release in this component's own tag namespace
@@ -137,16 +141,74 @@ public sealed class UpdateChecker
             }
             if (best is null || Compare(version, best.Version) > 0)
             {
+                var asset = PickDesktopAsset(release.Assets);
                 best = new UpdateRelease(
                     Component,
                     version,
                     release.TagName,
                     release.HtmlUrl ?? string.Empty,
                     release.Body,
-                    release.PublishedAt ?? default);
+                    release.PublishedAt ?? default,
+                    asset?.BrowserDownloadUrl,
+                    asset?.Name,
+                    asset?.Size ?? 0,
+                    ParseSha256Digest(asset?.Digest));
             }
         }
         return best;
+    }
+
+    internal static GitHubAsset? PickDesktopAsset(IReadOnlyList<GitHubAsset>? assets)
+    {
+        if (assets is null || assets.Count == 0)
+        {
+            return null;
+        }
+
+        GitHubAsset? fallback = null;
+        foreach (var asset in assets)
+        {
+            if (string.IsNullOrWhiteSpace(asset.Name) ||
+                string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl) ||
+                !asset.BrowserDownloadUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                !asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (asset.Name.Contains("MoliSync-Windows", StringComparison.OrdinalIgnoreCase) ||
+                asset.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase))
+            {
+                return asset;
+            }
+            fallback ??= asset;
+        }
+        return fallback;
+    }
+
+    internal static string? ParseSha256Digest(string? digest)
+    {
+        if (string.IsNullOrWhiteSpace(digest))
+        {
+            return null;
+        }
+        var value = digest.Trim();
+        if (value.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+        {
+            value = value["sha256:".Length..].Trim();
+        }
+        if (value.Length != 64)
+        {
+            return null;
+        }
+        foreach (var c in value)
+        {
+            if (c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f') or (>= 'A' and <= 'F')))
+            {
+                return null;
+            }
+        }
+        return value.ToLowerInvariant();
     }
 
     private bool TryLoadCache(out UpdateRelease? release, out DateTimeOffset checkedAt)
@@ -189,7 +251,11 @@ public sealed class UpdateChecker
                 cached.Tag,
                 cached.Url,
                 cached.Notes,
-                cached.PublishedAt);
+                cached.PublishedAt,
+                cached.DownloadUrl,
+                cached.AssetName,
+                cached.AssetSize,
+                cached.Sha256);
             return true;
         }
         catch (Exception exception) when (exception is IOException or JsonException or UnauthorizedAccessException)
@@ -209,7 +275,16 @@ public sealed class UpdateChecker
             }
             var payload = release is null
                 ? new UpdateCache(string.Empty, string.Empty, string.Empty, null, default)
-                : new UpdateCache(release.Version, release.Tag, release.Url, release.Notes, release.PublishedAt);
+                : new UpdateCache(
+                    release.Version,
+                    release.Tag,
+                    release.Url,
+                    release.Notes,
+                    release.PublishedAt,
+                    release.DownloadUrl,
+                    release.AssetName,
+                    release.AssetSize,
+                    release.Sha256);
             File.WriteAllText(_cachePath, JsonSerializer.Serialize(payload, UpdateJsonContext.Default.UpdateCache));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -250,7 +325,17 @@ public sealed class UpdateChecker
         string Tag,
         string Url,
         string? Notes,
-        DateTimeOffset PublishedAt);
+        DateTimeOffset PublishedAt,
+        string? DownloadUrl = null,
+        string? AssetName = null,
+        long AssetSize = 0,
+        string? Sha256 = null);
+
+    public sealed record GitHubAsset(
+        string? Name,
+        string? BrowserDownloadUrl,
+        long Size = 0,
+        string? Digest = null);
 
     public sealed record GitHubRelease(
         string? TagName,
@@ -258,11 +343,13 @@ public sealed class UpdateChecker
         string? Body,
         bool Draft,
         bool Prerelease,
-        DateTimeOffset? PublishedAt);
+        DateTimeOffset? PublishedAt,
+        List<GitHubAsset>? Assets = null);
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(List<UpdateChecker.GitHubRelease>))]
+[JsonSerializable(typeof(UpdateChecker.GitHubAsset))]
 [JsonSerializable(typeof(UpdateChecker.UpdateCache))]
 internal sealed partial class UpdateJsonContext : JsonSerializerContext
 {

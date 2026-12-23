@@ -253,7 +253,15 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     private string? _updateNotification;
     private string? _updateUrl;
     private string _updateStatus = "尚未检查更新";
+    private string _updateButtonText = "前往下载";
     private bool _isCheckingUpdates;
+    private bool _isDownloadingUpdate;
+    private bool _isDesktopUpdateReady;
+    private StagedUpdate? _stagedDesktopUpdate;
+    private string? _stagingVersion;
+    private string? _serverUpdateMessage;
+    private string? _serverUpdateUrl;
+    private CancellationTokenSource? _stageCancellation;
 
     public ShellViewModel(AppSettings settings, IClientLog log)
     {
@@ -326,7 +334,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
 
     public DeviceView? SelfDevice => Devices.Self;
 
-    public string Version => typeof(ShellViewModel).Assembly.GetName().Version?.ToString(3) ?? "0.5.2";
+    public string Version => typeof(ShellViewModel).Assembly.GetName().Version?.ToString(3) ?? "0.5.3";
 
     /// <summary>Banner text; null hides the banner entirely.</summary>
     public string? UpdateNotification
@@ -359,6 +367,24 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     {
         get => _isCheckingUpdates;
         private set => Set(ref _isCheckingUpdates, value);
+    }
+
+    public string UpdateButtonText
+    {
+        get => _updateButtonText;
+        private set => Set(ref _updateButtonText, value);
+    }
+
+    public bool IsDownloadingUpdate
+    {
+        get => _isDownloadingUpdate;
+        private set => Set(ref _isDownloadingUpdate, value);
+    }
+
+    public bool IsDesktopUpdateReady
+    {
+        get => _isDesktopUpdateReady;
+        private set => Set(ref _isDesktopUpdateReady, value);
     }
 
     public string DeviceName
@@ -427,6 +453,17 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             _session.P2p.FileReceived -= _p2pReceivedHandler;
             _p2pReceivedHandler = null;
         }
+        _stageCancellation?.Cancel();
+        _stageCancellation?.Dispose();
+        _stageCancellation = null;
+        _stagedDesktopUpdate = null;
+        _stagingVersion = null;
+        _serverUpdateMessage = null;
+        _serverUpdateUrl = null;
+        IsDownloadingUpdate = false;
+        IsDesktopUpdateReady = false;
+        UpdateButtonText = "前往下载";
+        UpdateNotification = null;
         _session = null;
         TextRecords.Clear();
         ImageRecords.Clear();
@@ -440,8 +477,10 @@ public sealed class ShellViewModel : INotifyPropertyChanged
 
     /// <summary>
     /// Checks the desktop release namespace and asks the server whether the
-    /// server itself is behind. Both are best effort: failures only update the
-    /// status line.
+    /// server itself is behind. When a newer desktop release with a direct
+    /// archive asset is found, it is silently downloaded, verified and staged
+    /// in the background (VS Code style) so clicking "重启以更新" swaps and
+    /// restarts immediately.
     /// </summary>
     public async Task CheckForUpdatesAsync(bool force, CancellationToken cancellationToken = default)
     {
@@ -458,27 +497,64 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             var desktop = await session.Updates.CheckAsync(force, cancellationToken).ConfigureAwait(true);
             var serverInfo = await session.Cloud.GetServerInfoAsync(cancellationToken).ConfigureAwait(true);
 
-            var messages = new List<string>();
-            string? url = null;
-
-            if (desktop is not null && UpdateChecker.Compare(desktop.Version, session.Updates.CurrentVersion) > 0)
-            {
-                messages.Add($"桌面端 {desktop.Version} 已发布（当前 {session.Updates.CurrentVersion}）");
-                url = desktop.Url;
-            }
-
             var serverUpdate = serverInfo?.ServerUpdate;
             if (serverUpdate is { UpToDate: false, Latest: { Length: > 0 } latest })
             {
-                messages.Add($"服务端 {latest} 已发布（当前 {serverUpdate.Current}），请升级服务器");
-                url ??= serverUpdate.UpdateUrl;
+                _serverUpdateMessage = $"服务端 {latest} 已发布（当前 {serverUpdate.Current}），请升级服务器";
+                _serverUpdateUrl = serverUpdate.UpdateUrl;
+            }
+            else
+            {
+                _serverUpdateMessage = null;
+                _serverUpdateUrl = null;
             }
 
-            UpdateNotification = messages.Count == 0 ? null : string.Join("；", messages);
-            UpdateUrl = url;
+            if (desktop is not null && UpdateChecker.Compare(desktop.Version, session.Updates.CurrentVersion) > 0)
+            {
+                if (!string.IsNullOrWhiteSpace(desktop.DownloadUrl))
+                {
+                    if (_stagedDesktopUpdate is { } already &&
+                        string.Equals(already.Version, desktop.Version, StringComparison.Ordinal))
+                    {
+                        ApplyReadyBanner(desktop);
+                    }
+                    else
+                    {
+                        UpdateUrl = desktop.Url;
+                        UpdateStatusText = $"发现新版本 {desktop.Version}，正在后台准备更新…";
+                        if (force)
+                        {
+                            UpdateButtonText = "后台准备中…";
+                            UpdateNotification = CombineUpdateBanner($"正在后台下载桌面端 {desktop.Version}…");
+                        }
+                        else if (_serverUpdateMessage is not null)
+                        {
+                            UpdateButtonText = "前往下载";
+                            UpdateNotification = _serverUpdateMessage;
+                            UpdateUrl = _serverUpdateUrl ?? desktop.Url;
+                        }
+                        _ = StageDesktopUpdateInBackgroundAsync(session, desktop);
+                    }
+                    return;
+                }
 
-            UpdateStatusText = messages.Count > 0
-                ? "发现可用更新"
+                // Release has no direct archive asset: fall back to browser link.
+                IsDesktopUpdateReady = false;
+                UpdateButtonText = "前往下载";
+                UpdateUrl = desktop.Url;
+                UpdateNotification = CombineUpdateBanner(
+                    $"桌面端 {desktop.Version} 已发布（当前 {session.Updates.CurrentVersion}）");
+                UpdateStatusText = "发现可用更新";
+                return;
+            }
+
+            _stagedDesktopUpdate = null;
+            IsDesktopUpdateReady = false;
+            UpdateButtonText = "前往下载";
+            UpdateNotification = _serverUpdateMessage;
+            UpdateUrl = _serverUpdateUrl;
+            UpdateStatusText = _serverUpdateMessage is not null
+                ? "服务端有可用更新"
                 : session.Updates.LastError is { Length: > 0 } error
                     ? $"检查失败：{error}"
                     : $"已是最新版本（{session.Updates.CurrentVersion}）";
@@ -486,6 +562,129 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         finally
         {
             IsCheckingUpdates = false;
+        }
+    }
+
+    private async Task StageDesktopUpdateInBackgroundAsync(AppSession session, UpdateRelease release)
+    {
+        if (IsDownloadingUpdate && string.Equals(_stagingVersion, release.Version, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _stageCancellation?.Cancel();
+        _stageCancellation?.Dispose();
+        var cts = new CancellationTokenSource();
+        _stageCancellation = cts;
+        _stagingVersion = release.Version;
+
+        IsDownloadingUpdate = true;
+        IsDesktopUpdateReady = false;
+        try
+        {
+            var progress = new Progress<UpdateDownloadProgress>(value =>
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!ReferenceEquals(_session, session))
+                    {
+                        return;
+                    }
+                    var percentText = value.TotalBytes > 0
+                        ? $"{value.Percent:0}%"
+                        : RecordItem.FormatBytes(value.DownloadedBytes);
+                    UpdateStatusText = $"正在后台下载 {release.Version}（{percentText}）…";
+                    if (HasUpdateNotification)
+                    {
+                        UpdateButtonText = $"下载中 {percentText}";
+                    }
+                });
+            });
+
+            var staged = await Task.Run(
+                () => session.Updater.StageAsync(release, progress, cts.Token),
+                cts.Token).ConfigureAwait(true);
+
+            if (!ReferenceEquals(_session, session) || cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _stagedDesktopUpdate = staged;
+            ApplyReadyBanner(release);
+        }
+        catch (OperationCanceledException)
+        {
+            // Session changed or shut down.
+        }
+        catch (Exception exception)
+        {
+            if (!ReferenceEquals(_session, session))
+            {
+                return;
+            }
+            _log.Warn($"background desktop update staging failed: {exception.Message}");
+            IsDesktopUpdateReady = false;
+            UpdateButtonText = "前往下载";
+            UpdateUrl = release.Url;
+            UpdateNotification = CombineUpdateBanner(
+                $"桌面端 {release.Version} 已发布（自动准备失败，可前往手动下载）");
+            UpdateStatusText = $"后台下载失败：{exception.Message}";
+        }
+        finally
+        {
+            if (ReferenceEquals(_session, session) && ReferenceEquals(_stageCancellation, cts))
+            {
+                _stagingVersion = null;
+                IsDownloadingUpdate = false;
+            }
+        }
+    }
+
+    private void ApplyReadyBanner(UpdateRelease release)
+    {
+        IsDesktopUpdateReady = true;
+        UpdateButtonText = "重启以更新";
+        UpdateUrl = release.Url;
+        UpdateNotification = CombineUpdateBanner($"桌面端 {release.Version} 已就绪，重启即可完成更新");
+        UpdateStatusText = $"新版本 {release.Version} 已就绪，点击「重启以更新」即可完成升级";
+    }
+
+    private string CombineUpdateBanner(string desktopPart) =>
+        string.IsNullOrEmpty(_serverUpdateMessage)
+            ? desktopPart
+            : $"{desktopPart}；{_serverUpdateMessage}";
+
+    /// <summary>
+    /// Applies the pre-staged desktop update and starts the new executable.
+    /// Returns true when the new process was launched and the caller must exit
+    /// immediately; returns false when no staged desktop update is ready.
+    /// </summary>
+    public bool TryApplyStagedDesktopUpdate(out string? error)
+    {
+        error = null;
+        var session = _session;
+        var staged = _stagedDesktopUpdate;
+        if (session is null || staged is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            session.Updater.ApplyAndRestart(staged);
+            return true;
+        }
+        catch (OperationCanceledException exception)
+        {
+            error = exception.Message;
+            return false;
+        }
+        catch (Exception exception)
+        {
+            _log.Error("applying staged desktop update failed", exception);
+            error = $"应用更新失败：{exception.Message}";
+            return false;
         }
     }
 

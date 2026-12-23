@@ -22,6 +22,8 @@ public partial class SettingsPage : UserControl
 
     public event EventHandler? ReconfigureRequested;
 
+    public event EventHandler? ApplyUpdateRequested;
+
     private ShellViewModel? Shell => DataContext as ShellViewModel;
 
     private void RefreshToggles()
@@ -43,11 +45,17 @@ public partial class SettingsPage : UserControl
             return;
         }
         await shell.CheckForUpdatesAsync(force: true);
-        if (shell.UpdateUrl is { Length: > 0 } url && shell.HasUpdateNotification)
+        if (!shell.IsDesktopUpdateReady &&
+            !shell.IsDownloadingUpdate &&
+            shell.UpdateUrl is { Length: > 0 } url &&
+            shell.HasUpdateNotification)
         {
             MainWindow.OpenExternal(url);
         }
     }
+
+    private void ApplyUpdate_OnClick(object? sender, RoutedEventArgs e) =>
+        ApplyUpdateRequested?.Invoke(this, EventArgs.Empty);
 
     private async void Save_OnClick(object? sender, RoutedEventArgs e)
     {

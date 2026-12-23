@@ -18,6 +18,8 @@ public sealed class AppSession : IAsyncDisposable
 {
     private readonly PinnedCertificateAuthority? _authority;
     private readonly HttpClient _http;
+    private readonly HttpClient _updateCheckHttp;
+    private readonly HttpClient _updateDownloadHttp;
     private readonly WindowsClipboardSink _clipboard;
     private readonly PinnedServerCertificateValidator _serverValidator;
     private readonly IClientLog _log;
@@ -49,6 +51,8 @@ public sealed class AppSession : IAsyncDisposable
         PinnedCertificateAuthority? authority,
         ClientIdentity identity,
         HttpClient http,
+        HttpClient updateCheckHttp,
+        HttpClient updateDownloadHttp,
         WindowsClipboardSink clipboard,
         SyncDispatcher dispatcher,
         CloudRepository cloud,
@@ -57,12 +61,15 @@ public sealed class AppSession : IAsyncDisposable
         P2pListener p2p,
         PinnedServerCertificateValidator serverValidator,
         UpdateChecker updates,
+        WindowsUpdater updater,
         IClientLog log)
     {
         Settings = settings;
         _authority = authority;
         Identity = identity;
         _http = http;
+        _updateCheckHttp = updateCheckHttp;
+        _updateDownloadHttp = updateDownloadHttp;
         _clipboard = clipboard;
         Dispatcher = dispatcher;
         Cloud = cloud;
@@ -70,6 +77,7 @@ public sealed class AppSession : IAsyncDisposable
         Control = control;
         P2p = p2p;
         Updates = updates;
+        Updater = updater;
         _serverValidator = serverValidator;
         _log = log;
     }
@@ -90,6 +98,9 @@ public sealed class AppSession : IAsyncDisposable
 
     /// <summary>Desktop-only release check; the cache lives in the data directory.</summary>
     public UpdateChecker Updates { get; }
+
+    /// <summary>VS Code-style background downloader and in-place self-updater.</summary>
+    public WindowsUpdater Updater { get; }
 
     /// <summary>
     /// DeviceID this client has on the server. It matches the certificate
@@ -122,6 +133,8 @@ public sealed class AppSession : IAsyncDisposable
 
         ClientIdentity? identity = null;
         HttpClient? http = null;
+        HttpClient? updateCheckHttp = null;
+        HttpClient? updateDownloadHttp = null;
         WindowsClipboardSink? clipboard = null;
         try
         {
@@ -144,15 +157,22 @@ public sealed class AppSession : IAsyncDisposable
             var dataDirectory = new DataDirectoryManager(settings.DataDirectory);
             var cloud = new CloudRepository(http, settings.ServerUrl, dataDirectory, log);
 
-            // Release checks talk to the public GitHub API directly, so they
-            // must not reuse the mTLS client: the client certificate is bound
-            // to the MoliSync server and would leak the identity elsewhere.
-            var updateHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            // Release checks and package downloads talk to GitHub directly, so
+            // they must not reuse the mTLS client: the client certificate is
+            // bound to the MoliSync server and would leak identity elsewhere.
+            updateCheckHttp = new HttpClient(
+                new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(15) },
+                disposeHandler: true)
+            {
+                Timeout = TimeSpan.FromSeconds(15),
+            };
+            updateDownloadHttp = WindowsUpdater.CreatePlainHttpClient();
             var updates = new UpdateChecker(
-                updateHttp,
+                updateCheckHttp,
                 log,
                 Path.Combine(settings.DataDirectory, "update-desktop.json"),
                 typeof(AppSession).Assembly.GetName().Version?.ToString(3) ?? "0.0.0");
+            var updater = new WindowsUpdater(updateDownloadHttp, log);
 
             // The listener is created before the control plane starts so the
             // first hello already advertises a real port.
@@ -166,6 +186,8 @@ public sealed class AppSession : IAsyncDisposable
                 authority,
                 identity,
                 http,
+                updateCheckHttp,
+                updateDownloadHttp,
                 clipboard,
                 dispatcher,
                 cloud,
@@ -174,6 +196,7 @@ public sealed class AppSession : IAsyncDisposable
                 p2p,
                 validator,
                 updates,
+                updater,
                 log);
             control.SessionTicketReceived += appSession.OnSessionTicketReceived;
             dispatcher.WelcomeReceived += appSession.OnWelcome;
@@ -185,6 +208,8 @@ public sealed class AppSession : IAsyncDisposable
         catch
         {
             http?.Dispose();
+            updateCheckHttp?.Dispose();
+            updateDownloadHttp?.Dispose();
             clipboard?.DisposeAsync().AsTask().GetAwaiter().GetResult();
             identity?.Dispose();
             authority?.Dispose();
@@ -247,6 +272,8 @@ public sealed class AppSession : IAsyncDisposable
         await _clipboard.DisposeAsync().ConfigureAwait(false);
         await P2p.DisposeAsync().ConfigureAwait(false);
         _http.Dispose();
+        _updateCheckHttp.Dispose();
+        _updateDownloadHttp.Dispose();
         Identity.Dispose();
         _authority?.Dispose();
         _cancellation.Dispose();

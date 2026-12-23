@@ -103,16 +103,18 @@
         </Border>
 
         <Border Classes="panel">
-          <Grid ColumnDefinitions="*,Auto,Auto,Auto">
+          <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto">
             <StackPanel>
               <TextBlock Text="关于 MoliSync" Classes="h2" />
               <TextBlock Text="{Binding Version, StringFormat='Windows 客户端 {0} · 协议 v1'}" Classes="caption" />
               <TextBlock Text="{Binding UpdateStatusText}" Classes="caption" Margin="0,3,0,0" />
             </StackPanel>
-            <Button Grid.Column="1" Classes="small" Click="CheckUpdates_OnClick"
+            <Button Grid.Column="1" Classes="small primary" Click="ApplyUpdate_OnClick"
+                    IsVisible="{Binding IsDesktopUpdateReady}" Margin="0,0,8,0">重启以更新</Button>
+            <Button Grid.Column="2" Classes="small" Click="CheckUpdates_OnClick"
                     IsEnabled="{Binding !IsCheckingUpdates}">检查更新</Button>
-            <Button Grid.Column="2" Classes="small" Click="OpenLogs_OnClick">查看日志</Button>
-            <Button Grid.Column="3" Classes="small" Click="Save_OnClick">保存</Button>
+            <Button Grid.Column="3" Classes="small" Click="OpenLogs_OnClick">查看日志</Button>
+            <Button Grid.Column="4" Classes="small" Click="Save_OnClick">保存</Button>
           </Grid>
         </Border>
       </StackPanel>
