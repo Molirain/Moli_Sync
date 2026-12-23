@@ -51,3 +51,5 @@ node_modules/
 # Test and coverage output
 *.out
 coverage.html
+.sim-data/
+
